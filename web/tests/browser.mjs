@@ -111,7 +111,7 @@ try {
     }
     await expect(section.locator('a[href$=".idsig"]')).toHaveCount(0);
   }
-  await expect(pa).toHaveTitle("CatChat — мессенджер");
+  await expect(pa).toHaveTitle("CatChat 0.9.1 — мессенджер");
   await expect(pa.locator("h1")).not.toContainText("издалека");
   await checkDownloads(pa);
   fs.mkdirSync(path.join(root, "web/.data"), { recursive: true });

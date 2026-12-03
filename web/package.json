@@ -4,7 +4,7 @@
   "version": "1.0.0",
   "type": "module",
   "scripts": {
-    "build": "esbuild src/app.js --bundle --minify --target=es2022 --outfile=static/app.js",
+    "build": "esbuild src/app.js --bundle --minify --target=es2022 --define:__CATCHAT_TEST_ADMIN_KEY__=undefined --outfile=static/app.js",
     "test:browser": "node tests/browser.mjs",
     "build:surge": "node build-surge.mjs",
     "test:surge": "node tests/surge.mjs",

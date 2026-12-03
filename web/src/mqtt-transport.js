@@ -4,6 +4,7 @@
  */
 import mqtt from "mqtt";
 import * as C from "./crypto.js";
+import * as A from "./admin-protocol.js";
 
 const ROOT = "catchat/v3";
 const validNick = (n) => typeof n === "string" && /^[a-z0-9]{3,32}$/.test(n);
@@ -22,6 +23,14 @@ const timeout = (promise, ms, message) => {
 export class MqttTransport {
   constructor(config) {
     this.config = { ...config };
+    this.adminConfig = A.defaults();
+    this.adminIdentity = null;
+    this.adminUsers = new Map();
+    this.adminStatus = new Map();
+    this.adminStories = new Set();
+    this.listeners = new Set();
+    this.configLoaded = false;
+    this.receiving = Promise.resolve();
     this.client = null;
     this.nick = null;
     this.ready = false;
@@ -50,6 +59,7 @@ export class MqttTransport {
 
   async start(nick = null) {
     if (this.client) await this.stop();
+    await this.loadAdminCache();
     const url = new URL(this.config.url);
     const local = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
     if (
@@ -100,11 +110,19 @@ export class MqttTransport {
               ...[...this.watched].flatMap((peer) => this.peerTopics(peer)),
             ]
           : [];
+        topics.push(A.ADMIN_TOPIC);
+        if (this.adminIdentity)
+          topics.push(
+            `${ROOT}/registry/+`,
+            `${ROOT}/status/+`,
+            `${ROOT}/stories/+`,
+          );
         if (topics.length) await this.subscribe(topics, client);
         if (this.client !== client) return;
         this.ready = true;
         for (const waiter of this.waiters) waiter.resolve();
         this.waiters.clear();
+        this.changed();
       } catch {
         this.rejectWaiters(
           fail("Брокер не разрешил подписку на топики CatChat. Проверьте ACL."),
@@ -112,8 +130,16 @@ export class MqttTransport {
       }
     });
     client.on("message", (topic, payload) => {
-      if (this.client === client)
-        this.receive(topic, new Uint8Array(payload)).catch(() => {});
+      if (this.client === client) {
+        // Preserve revision/profile order even while asynchronous verification runs.
+        this.receiving = this.receiving
+          .then(
+            () =>
+              this.client === client &&
+              this.receive(topic, new Uint8Array(payload)),
+          )
+          .catch(() => {});
+      }
     });
     client.on("error", (error) => {
       // Never display broker passwords, raw connection options or URL credentials.
@@ -127,7 +153,10 @@ export class MqttTransport {
     });
     for (const event of ["offline", "close", "disconnect"])
       client.on(event, () => {
-        if (this.client === client) this.ready = false;
+        if (this.client === client) {
+          this.ready = false;
+          this.changed();
+        }
       });
     await this.waitOnline();
   }
@@ -200,9 +229,58 @@ export class MqttTransport {
 
   async receive(topic, payload) {
     if (payload.length > 1200000 || !topic.startsWith(ROOT + "/")) return;
+    if (topic === A.ADMIN_TOPIC) {
+      if (payload.length) {
+        try {
+          await this.acceptAdmin(JSON.parse(C.text.decode(payload)));
+        } catch {
+          /* Ignore malformed/untrusted configuration. */
+        }
+      }
+      return;
+    }
     const [, , kind, nick, extra] = topic.split("/");
     if (!validNick(nick) || extra) return;
+    if (this.adminIdentity && ["status", "stories"].includes(kind)) {
+      if (kind === "stories")
+        payload.length
+          ? this.adminStories.add(nick)
+          : this.adminStories.delete(nick);
+      else if (!payload.length) this.adminStatus.delete(nick);
+      else {
+        try {
+          this.adminStatus.set(nick, JSON.parse(C.text.decode(payload)));
+        } catch {}
+      }
+      this.changed();
+    }
     if (kind === "registry") {
+      if (this.adminIdentity) {
+        if (!payload.length) this.adminUsers.delete(nick);
+        else {
+          try {
+            const profile = JSON.parse(C.text.decode(payload));
+            this.adminUsers.set(nick, {
+              username: nick,
+              name: String(profile.name || nick),
+              bio: String(profile.bio || ""),
+              enc_pub: profile.enc_pub,
+              sign_pub: profile.sign_pub,
+              ts: profile.ts,
+              valid:
+                profile.username === nick && (await C.verifyProfile(profile)),
+            });
+          } catch {
+            this.adminUsers.set(nick, {
+              username: nick,
+              name: nick,
+              valid: false,
+            });
+          }
+        }
+        this.changed();
+        return;
+      }
       const lookup = this.lookups.get(nick);
       try {
         const profile = JSON.parse(C.text.decode(payload));
@@ -304,13 +382,20 @@ export class MqttTransport {
       return {
         transport: "mqtt-direct",
         online: this.online,
-        version: "0.7.0-web-surge",
+        version: A.APP_VERSION + "-web-surge",
         max_file: 600000,
         terms_version: "1.1",
       };
     if (path.startsWith("profile/"))
       return this.profile(decodeURIComponent(path.slice(8)));
     if (path === "register") {
+      await this.refreshAdmin();
+      if (A.RESERVED_NICKS.has(body.username))
+        throw fail("Этот @user зарезервирован", 403);
+      if (!this.adminConfig.registration_open)
+        throw fail("Регистрация временно закрыта администратором", 403);
+      if (A.isBanned(this.adminConfig, body.username))
+        throw fail("Этот аккаунт заблокирован администратором", 403);
       if (!(await C.verifyProfile(body)) || !validNick(body.username))
         throw fail("Неверный профиль", 400);
       if (await this.profile(body.username, true))
@@ -324,6 +409,9 @@ export class MqttTransport {
       return { ok: true };
     }
     if (path === "auth/challenge") {
+      await this.refreshAdmin();
+      if (A.isBanned(this.adminConfig, body.username))
+        throw fail("Этот аккаунт заблокирован администратором", 403);
       await this.profile(body.username);
       const challenge = C.b64(C.random(32));
       this.challenges.clear();
@@ -347,6 +435,8 @@ export class MqttTransport {
         ))
       )
         throw fail("Неверная подпись входа", 401);
+      if (A.isBanned(this.adminConfig, record.nick))
+        throw fail("Этот аккаунт заблокирован администратором", 403);
       await this.start(record.nick);
       return { username: record.nick };
     }
@@ -360,6 +450,15 @@ export class MqttTransport {
       return { ok: true };
     }
     if (!this.nick) throw fail("Войдите в аккаунт", 401);
+    if (path === "publish" || path === "profile") {
+      const blocked = A.blockedReason(this.adminConfig, this.nick);
+      if (blocked) throw fail(blocked.title + ": " + blocked.text, 403);
+      if (
+        ["inbox", "typing"].includes(body.kind) &&
+        A.isBanned(this.adminConfig, body.peer)
+      )
+        throw fail("Получатель заблокирован администратором", 403);
+    }
     if (path === "profile" && method === "PUT") {
       const old = this.profiles.get(this.nick);
       if (
@@ -423,5 +522,109 @@ export class MqttTransport {
     await this.stop();
     this.config = { ...this.config, ...config };
     this.profiles.clear();
+    this.adminConfig = A.defaults();
+    this.configLoaded = false;
+    await this.loadAdminCache();
+    this.changed();
+  }
+
+  onChange(listener) {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+  changed() {
+    for (const listener of this.listeners) {
+      try {
+        listener();
+      } catch {}
+    }
+  }
+  adminCacheKey() {
+    return "catchat-admin-config-v1:" + this.config.url;
+  }
+  async loadAdminCache() {
+    if (this.configLoaded) return;
+    this.configLoaded = true;
+    try {
+      await this.acceptAdmin(
+        JSON.parse(localStorage.getItem(this.adminCacheKey())),
+      );
+    } catch {}
+  }
+  async acceptAdmin(config) {
+    if (config?.rev <= this.adminConfig.rev || !(await A.verifyConfig(config)))
+      return false;
+    if (config.rev <= this.adminConfig.rev) return false;
+    this.adminConfig = A.normalize(config);
+    try {
+      localStorage.setItem(this.adminCacheKey(), JSON.stringify(config));
+    } catch {}
+    this.changed();
+    return true;
+  }
+  async refreshAdmin() {
+    await this.ensureConnected();
+    await this.subscribe([A.ADMIN_TOPIC]);
+    // Retained messages may arrive after SUBACK; cache covers reconnect/offline use.
+    await new Promise((resolve) => setTimeout(resolve, 1200));
+    await this.receiving;
+    return this.adminConfig;
+  }
+  async enterAdmin(ident) {
+    const proof = C.bytes("CatChat admin session");
+    if (
+      !ident ||
+      !(await C.verify(A.ADMIN_PUBLIC_KEY, await C.sign(ident, proof), proof))
+    )
+      throw fail("Неверный ключ администратора", 403);
+    this.adminIdentity = ident;
+    this.adminUsers.clear();
+    this.adminStatus.clear();
+    this.adminStories.clear();
+    try {
+      await this.start();
+      await this.refreshAdmin();
+    } catch (error) {
+      this.adminIdentity = null;
+      await this.stop();
+      throw error;
+    }
+  }
+  async leaveAdmin() {
+    this.adminIdentity = null;
+    this.adminUsers.clear();
+    this.adminStatus.clear();
+    this.adminStories.clear();
+    await this.stop();
+  }
+  async updateAdmin(mutate) {
+    if (!this.adminIdentity) throw fail("Нужен ключ администратора", 403);
+    if (this.updatingAdmin) throw fail("Дождитесь предыдущей команды", 409);
+    this.updatingAdmin = true;
+    try {
+      await this.refreshAdmin();
+      const next = JSON.parse(JSON.stringify(A.bodyOf(this.adminConfig)));
+      mutate(next);
+      next.rev = Math.max(this.adminConfig.rev + 1, Date.now());
+      next.ts = C.now();
+      const signed = await A.signConfig(next, this.adminIdentity);
+      await this.send(A.ADMIN_TOPIC, C.bytes(JSON.stringify(signed)), true);
+      await this.acceptAdmin(signed);
+    } finally {
+      this.updatingAdmin = false;
+    }
+  }
+  async clearAdminData(kind, nick) {
+    if (
+      !this.adminIdentity ||
+      !["registry", "status", "stories"].includes(kind) ||
+      !validNick(nick)
+    )
+      throw fail("Недопустимая команда", 403);
+    await this.send(`${ROOT}/${kind}/${nick}`, new Uint8Array(), true);
+    if (kind === "registry") this.adminUsers.delete(nick);
+    if (kind === "stories") this.adminStories.delete(nick);
+    if (kind === "status") this.adminStatus.delete(nick);
+    this.changed();
   }
 }

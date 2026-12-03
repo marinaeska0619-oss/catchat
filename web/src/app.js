@@ -1,5 +1,8 @@
 import * as C from "./crypto.js";
 import { downloadsHTML } from "./downloads.js";
+import * as A from "./admin-protocol.js";
+import { mountAdmin } from "./admin-ui.js";
+import logoFallback from "./logo-fallback.js";
 
 const $ = (s, root = document) => root.querySelector(s);
 const $$ = (s, root = document) => [...root.querySelectorAll(s)];
@@ -34,6 +37,19 @@ const icon = (n, cls = "") =>
   `<svg class="icon ${cls}" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${icons[n] || icons.chat}</svg>`;
 const logo = () =>
   '<img class="brand-logo" src="/icon.png" alt="CatChat" width="150" height="150" decoding="async">';
+document.addEventListener(
+  "error",
+  (event) => {
+    const image = event.target;
+    if (
+      image instanceof HTMLImageElement &&
+      image.classList.contains("brand-logo") &&
+      image.getAttribute("src") !== logoFallback
+    )
+      image.src = logoFallback;
+  },
+  true,
+);
 const esc = (s) =>
   String(s ?? "").replace(
     /[&<>"']/g,
@@ -60,6 +76,10 @@ const S = {
   typing: {},
   online: {},
   busy: false,
+  adminMode: false,
+  blocked: null,
+  historyLimit: 60,
+  notifications: new Map(),
   generation: 0,
 };
 let dbPromise;
@@ -137,6 +157,7 @@ function toast(message, error = false) {
 function modal(title, html, setup) {
   const d = $("#modal");
   if (d.open) d.close();
+  d.classList.remove("message-sheet");
   d.innerHTML = `<div class="modal-head"><h2>${esc(title)}</h2>${button("Закрыть", "close", "icon-btn", "data-close")}</div>${html}`;
   $("[data-close]", d).onclick = () => d.close();
   d.showModal();
@@ -211,16 +232,19 @@ function terms() {
   );
 }
 function auth(mode = "login") {
+  document.title = `CatChat ${A.APP_VERSION} — мессенджер`;
   S.generation++;
+  S.blocked = null;
   S.profile = null;
   S.ident = null;
   S.vault = null;
   S.peer = null;
   app.className = "";
-  app.innerHTML = `<main class="auth-layout"><section class="auth-story"><a class="wordmark" href="/">${logo()} CatChat<span>●</span></a><div class="story-copy"><div class="eyebrow"><span class="live-dot"></span> СООБЩЕНИЯ. ФАЙЛЫ. ГРУППЫ.</div><h1>Общение.<br>Без лишних<br>слов.</h1><p>Личные сообщения, групповые чаты и файлы.<br>В браузере, на Android и Windows.</p><div class="illustration"><div class="orbit o1"></div><div class="orbit o2"></div><div class="cat-portrait">${logo()}</div><div class="float-note note-one">Файл отправлен <span>↗</span><small>только что · ✓✓</small></div><div class="float-note note-two">На связи <span>●</span></div><div class="spark s1">✳</div><div class="spark s2">✧</div></div></div><footer>${icon("shield")} Личное остаётся личным.<span>© 2026 CatChat</span></footer></section>
+  app.innerHTML = `<main class="auth-layout"><section class="auth-story"><a class="wordmark" href="/">${logo()} CatChat<span>●</span></a><div class="story-copy"><div class="eyebrow"><span class="live-dot"></span> СООБЩЕНИЯ. ФАЙЛЫ. ГРУППЫ.</div><h1>На связи.<br>Где бы вы<br>ни были.</h1><p>Общайтесь, делитесь новостями и планами.<br>CatChat — в браузере, на Android и Windows.</p><div class="illustration"><div class="orbit o1"></div><div class="orbit o2"></div><div class="cat-portrait">${logo()}</div><div class="float-note note-one">Файл отправлен <span>↗</span><small>только что · ✓✓</small></div><div class="float-note note-two">На связи <span>●</span></div><div class="spark s1">✳</div><div class="spark s2">✧</div></div></div><footer>${icon("shield")} Личное остаётся личным.<span>© 2026 CatChat</span></footer></section>
   <section class="auth-panel"><div class="auth-top"><span>${S.config.transport === "local" ? "АВТОНОМНЫЙ СЕРВЕР" : "CATСHAT · MQTT"}</span><button id="auth-theme" class="icon-btn" aria-label="Сменить тему">${icon("sun")}</button></div><div class="auth-card"><div class="small-logo">${logo()}</div><div class="eyebrow">CATСHAT · ВЕБ-ВЕРСИЯ</div><h2>${mode === "register" ? "Создать аккаунт" : "Вход в CatChat"}</h2><p class="muted">${mode === "register" ? "Выберите имя пользователя и надёжный пароль." : "Войдите с аккаунтом CatChat."}</p><div class="auth-tabs"><button data-mode="login" class="${mode === "login" ? "active" : ""}">Вход</button><button data-mode="register" class="${mode === "register" ? "active" : ""}">Регистрация</button></div>
-  <form id="auth-form">${mode === "register" ? '<label>Как вас называть<input name="name" maxlength="80" autocomplete="nickname" placeholder="Ваше имя" required></label>' : ""}<label>Имя пользователя<div class="input-wrap"><span>@</span><input name="username" minlength="3" maxlength="32" autocomplete="username" pattern="[a-z0-9]{3,32}" placeholder="username" required></div></label><label>Пароль<div class="input-wrap"><input name="password" type="password" minlength="${mode === "register" ? 8 : 1}" maxlength="256" autocomplete="${mode === "register" ? "new-password" : "current-password"}" placeholder="${mode === "register" ? "Не менее 8 символов" : "Ваш надёжный пароль"}" required><button type="button" id="reveal" class="reveal" aria-label="Показать пароль">◉</button></div></label>${mode === "register" ? '<label class="checkbox"><input name="terms" type="checkbox" required><span>Принимаю <button type="button" id="terms">условия использования</button></span></label>' : '<p class="password-note">Пароль открывает ваши ключи. Восстановить его нельзя.</p>'}<p class="form-error" id="auth-error" role="alert"></p><button type="submit" class="primary auth-submit">${mode === "register" ? "Создать аккаунт" : "Войти в CatChat"} <span>↗</span></button></form><div class="secure-note">${icon("lock")} Сквозное шифрование. Никакой рекламы.</div>${directMqtt ? '<div class="mode-note">Подключение напрямую к MQTT. Совместимо с CatChat v3.<br><button type="button" class="text-button" id="mqtt-settings">Настройки подключения</button></div>' : ""}${S.config.transport === "local" ? '<div class="mode-note">Отдельный веб-сервер: аккаунты и сообщения не связаны с MQTT-приложением.</div>' : ""}${downloadsHTML()}</div><footer class="auth-bottom"><button id="privacy">О конфиденциальности</button><span>Android · Windows · Web <b>✳</b></span></footer></section></main>`;
+  <form id="auth-form">${mode === "register" ? '<label>Как вас называть<input name="name" maxlength="80" autocomplete="nickname" placeholder="Ваше имя" required></label>' : ""}<label>Имя пользователя<div class="input-wrap"><span>@</span><input name="username" minlength="3" maxlength="32" autocomplete="username" pattern="[a-z0-9]{3,32}" placeholder="username" required></div></label><label>Пароль<div class="input-wrap"><input name="password" type="password" minlength="${mode === "register" ? 8 : 1}" maxlength="256" autocomplete="${mode === "register" ? "new-password" : "current-password"}" placeholder="${mode === "register" ? "Не менее 8 символов" : "Ваш надёжный пароль"}" required><button type="button" id="reveal" class="reveal" aria-label="Показать пароль">◉</button></div></label>${mode === "register" ? '<label class="checkbox"><input name="terms" type="checkbox" required><span>Принимаю <button type="button" id="terms">условия использования</button></span></label>' : '<p class="password-note">Пароль открывает ваши ключи. Восстановить его нельзя.</p>'}<p class="form-error" id="auth-error" role="alert"></p><button type="submit" class="primary auth-submit">${mode === "register" ? "Создать аккаунт" : "Войти в CatChat"} <span>↗</span></button></form><div class="secure-note">${icon("lock")} Сквозное шифрование. Никакой рекламы.</div>${directMqtt ? '<div class="mode-note">Подключение напрямую к MQTT. Совместимо с CatChat v3.<br><button type="button" class="text-button" id="mqtt-settings">Настройки подключения</button></div>' : ""}${S.config.transport === "local" ? '<div class="mode-note">Отдельный веб-сервер: аккаунты и сообщения не связаны с MQTT-приложением.</div>' : ""}<p id="admin-auth-note" class="mode-note" role="status" hidden></p>${downloadsHTML()}</div><footer class="auth-bottom"><button id="privacy">О конфиденциальности</button><span>Android · Windows · Web <b>✳</b></span></footer></section></main>`;
   $$("[data-mode]").forEach((b) => (b.onclick = () => auth(b.dataset.mode)));
+  updateAuthPolicy();
   $("#privacy").onclick = terms;
   $("#mqtt-settings")?.addEventListener("click", mqttSettings);
   $("#terms")?.addEventListener("click", terms);
@@ -243,6 +267,21 @@ function auth(mode = "login") {
       const username = f.get("username").trim();
       if (!validNick(username))
         throw Error("Логин: 3–32 строчные латинские буквы или цифры");
+      if (directMqtt && username === "admin" && mode === "login") {
+        const password = f.get("password");
+        $("[name=password]").value = "";
+        await openAdmin(password);
+        return;
+      }
+      if (directMqtt) {
+        await directMqtt.refreshAdmin();
+        if (A.isBanned(directMqtt.adminConfig, username))
+          throw Error("Этот аккаунт заблокирован администратором");
+        if (mode === "register" && A.RESERVED_NICKS.has(username))
+          throw Error("Этот @user зарезервирован");
+        if (mode === "register" && !directMqtt.adminConfig.registration_open)
+          throw Error("Регистрация временно закрыта администратором");
+      }
       let profile, ident;
       if (mode === "register") {
         ({ profile, ident } = await C.createAccount(
@@ -294,7 +333,8 @@ function auth(mode = "login") {
       S.tab = "all";
       await save();
       shell();
-      await status(true);
+      applyAdminState();
+      if (!S.blocked) await status(true);
       const retained = await api("retained");
       for (const event of retained) await incoming(event);
       poll(S.generation);
@@ -347,9 +387,27 @@ function toggleTheme() {
     document.documentElement.classList.contains("light") ? "light" : "dark",
   );
 }
+function applyAppearance() {
+  const accent = localStorage.getItem("catchat-accent") || "default";
+  document.documentElement.dataset.accent = [
+    "default",
+    "blue",
+    "violet",
+    "orange",
+  ].includes(accent)
+    ? accent
+    : "default";
+  document.documentElement.classList.toggle(
+    "logo-tinted",
+    localStorage.getItem("catchat-logo-tint") === "true",
+  );
+}
+applyAppearance();
 if (localStorage.getItem("catchat-theme") === "light")
   document.documentElement.classList.add("light");
 async function getProfile(nick, refresh = false) {
+  if (directMqtt && A.isBanned(directMqtt.adminConfig, nick))
+    throw Error("Этот пользователь заблокирован администратором");
   if (!refresh && Object.hasOwn(S.vault.contacts, nick))
     return S.vault.contacts[nick];
   const profile = await api("profile/" + nick);
@@ -398,6 +456,7 @@ function shell() {
   renderList();
   renderStories();
   renderConversation();
+  renderAnnouncement();
 }
 function renderList() {
   if (!$("#chat-list") || !S.vault) return;
@@ -412,21 +471,29 @@ function renderList() {
   $("#unread-count").textContent = total;
   $("#unread-count").hidden = !total;
   $("#chat-count").textContent = peers.length ? " " + peers.length : "";
-  document.title = total ? `(${total}) CatChat` : "CatChat";
+  document.title = total
+    ? `(${total}) CatChat ${A.APP_VERSION}`
+    : `CatChat ${A.APP_VERSION}`;
   const filtered = peers.filter(
     (p) =>
       (name(p) + " " + p).toLowerCase().includes(S.filter.toLowerCase()) &&
       (S.tab !== "unread" || unread(p)),
   );
-  $("#chat-list").innerHTML =
+  const listHTML =
     filtered
       .map((peer) => {
         const m = messages(peer).at(-1),
-          n = unread(peer);
-        return `<button class="chat-item ${peer === S.peer ? "selected" : ""}" data-peer="${esc(peer)}">${avatar(peer)}<span class="chat-info"><span class="chat-top"><strong>${esc(name(peer))}</strong><time>${m ? time(m.ts) : ""}</time></span><span class="chat-bottom"><span>${m?.from === S.profile.username ? '<span class="ticks">✓✓</span> ' : ""}${esc(preview(m))}</span>${n ? `<b class="badge">${n}</b>` : ""}</span></span></button>`;
+          n = unread(peer),
+          banned = directMqtt && A.isBanned(directMqtt.adminConfig, peer);
+        return `<button class="chat-item ${peer === S.peer ? "selected" : ""}" data-peer="${esc(peer)}">${avatar(peer)}<span class="chat-info"><span class="chat-top"><strong>${esc(name(peer))}</strong><time>${m ? time(m.ts) : ""}</time></span><span class="chat-bottom"><span>${m?.from === S.profile.username ? '<span class="ticks">✓✓</span> ' : ""}${esc(banned ? "Заблокирован администратором" : preview(m))}</span>${n ? `<b class="badge">${n}</b>` : ""}</span></span></button>`;
       })
       .join("") ||
     `<div class="list-empty">${icon(S.filter ? "search" : "chat")}<h3>${S.filter ? "Ничего не найдено" : S.tab === "unread" ? "Всё прочитано" : "Здесь начнутся разговоры"}</h3><p>${S.filter ? "Попробуйте другое имя" : S.tab === "unread" ? "Можно выдохнуть и вернуться к своим делам." : "Найдите друга по @user и скажите «привет»."}</p>${!S.filter && S.tab !== "unread" ? '<button class="text-button" id="empty-new">Начать разговор ↗</button>' : ""}</div>`;
+  const list = $("#chat-list");
+  if (list.dataset.rendered !== listHTML) {
+    list.innerHTML = listHTML;
+    list.dataset.rendered = listHTML;
+  }
   $$("[data-peer]", $("#chat-list")).forEach(
     (b) => (b.onclick = () => openChat(b.dataset.peer)),
   );
@@ -438,6 +505,7 @@ function renderStories() {
     (s) =>
       s.ts > Date.now() / 1000 - 86400 &&
       s.author !== S.profile.username &&
+      !(directMqtt && A.isBanned(directMqtt.adminConfig, s.author)) &&
       S.vault.contacts[s.author],
   );
   $("#story-strip").innerHTML =
@@ -490,7 +558,10 @@ function newChat() {
   );
 }
 async function openChat(peer) {
+  if (S.blocked) return;
+  if (S.peer !== peer) S.historyLimit = 60;
   S.peer = peer;
+  closeNotifications(peer);
   S.reply = null;
   app.classList.add("chat-open");
   renderConversation();
@@ -511,15 +582,23 @@ function renderConversation() {
     return;
   }
   const peer = S.peer;
-  box.innerHTML = `<header class="conversation-head">${button("Назад", "arrow", "icon-btn back", 'id="back"')}<button class="contact-head" id="contact-head">${avatar(peer)}<span><strong>${esc(name(peer))}</strong><small id="peer-status">${statusText(peer)}</small></span></button><div class="head-actions">${button("Поиск в переписке", "search", "icon-btn", 'id="message-search"')}${button("О чате", "more", "icon-btn", 'id="chat-menu"')}</div></header><div class="chat-search-panel" hidden><input id="message-filter" placeholder="Найти сообщение…" aria-label="Найти сообщение">${button("Закрыть поиск", "close", "icon-btn", 'id="close-filter"')}</div><div class="message-area" id="message-area"><div class="encryption-banner">${icon("lock")} Этот разговор виден только его участникам.</div><div id="messages"></div></div><div id="reply-bar"></div><form class="composer" id="composer">${button("Прикрепить файл", "attach", "icon-btn", 'type="button" id="attach"')}<textarea id="draft" rows="1" maxlength="10000" placeholder="Сообщение…" aria-label="Сообщение"></textarea>${button("Эмодзи", "smile", "icon-btn", 'type="button" id="emoji"')}${button("Голосовое сообщение", "mic", "icon-btn", 'type="button" id="record"')}${button("Отправить", "send", "send-btn", 'type="submit" id="send"')}</form><div class="composer-hint">Enter — отправить <span>Shift + Enter — новая строка</span>${icon("lock")}</div><input type="file" id="attachment" hidden>`;
+  if (!$("#composer", box))
+    box.innerHTML = `<header class="conversation-head">${button("Назад", "arrow", "icon-btn back", 'id="back"')}<button class="contact-head" id="contact-head">${avatar(peer)}<span><strong>${esc(name(peer))}</strong><small id="peer-status">${statusText(peer)}</small></span></button><div class="head-actions">${button("Поиск в переписке", "search", "icon-btn", 'id="message-search"')}${button("О чате", "more", "icon-btn", 'id="chat-menu"')}</div></header><div class="chat-search-panel" hidden><input id="message-filter" placeholder="Найти сообщение…" aria-label="Найти сообщение">${button("Закрыть поиск", "close", "icon-btn", 'id="close-filter"')}</div><div class="message-area" id="message-area"><div class="encryption-banner">${icon("lock")} Этот разговор виден только его участникам.</div><div id="messages"></div></div><div id="reply-bar"></div><form class="composer" id="composer">${button("Прикрепить файл", "attach", "icon-btn", 'type="button" id="attach"')}<textarea id="draft" rows="1" maxlength="10000" placeholder="Сообщение…" aria-label="Сообщение"></textarea>${button("Эмодзи", "smile", "icon-btn", 'type="button" id="emoji"')}${button("Голосовое сообщение", "mic", "icon-btn", 'type="button" id="record"')}${button("Отправить", "send", "send-btn", 'type="submit" id="send"')}</form><div class="composer-hint">Enter — отправить <span>Shift + Enter — новая строка</span>${icon("lock")}</div><input type="file" id="attachment" hidden>`;
+  $("#contact-head").innerHTML =
+    `${avatar(peer)}<span><strong>${esc(name(peer))}</strong><small id="peer-status">${statusText(peer)}</small></span>`;
+  $("#draft").value = "";
+  $("#draft").style.height = "auto";
+  $("#message-filter").value = "";
+  $(".chat-search-panel").hidden = true;
+  renderReply();
   $("#back").onclick = () => {
     S.peer = null;
     app.classList.remove("chat-open");
     renderConversation();
     renderList();
   };
-  $("#contact-head").onclick = () => peerInfo(peer);
-  $("#chat-menu").onclick = () => chatMenu(peer);
+  $("#contact-head").onclick = () => peerInfo(S.peer);
+  $("#chat-menu").onclick = () => chatMenu(S.peer);
   $("#message-search").onclick = () => {
     $(".chat-search-panel").hidden = false;
     $("#message-filter").focus();
@@ -556,6 +635,8 @@ function renderConversation() {
   renderMessages();
 }
 function statusText(peer) {
+  if (directMqtt && A.isBanned(directMqtt.adminConfig, peer))
+    return "Заблокирован администратором";
   return peer.startsWith("#")
     ? `${S.vault.groups[peer.slice(1)]?.members.length || 0} участников`
     : S.typing[peer] > Date.now()
@@ -593,13 +674,14 @@ function renderMessages(scroll = true) {
   if (!root || !S.peer) return;
   const filter = $("#message-filter")?.value.toLowerCase() || "";
   let lastDay = "";
-  root.innerHTML =
-    messages(S.peer)
-      .filter(
-        (m) =>
-          !filter ||
-          (m.text || m.filename || "").toLowerCase().includes(filter),
-      )
+  const area = $("#message-area");
+  const all = messages(S.peer).filter(
+    (m) =>
+      !filter || (m.text || m.filename || "").toLowerCase().includes(filter),
+  );
+  const visible = filter ? all : all.slice(-S.historyLimit);
+  let html =
+    visible
       .map((m) => {
         const mine = m.from === S.profile.username,
           day = new Date(m.ts * 1000).toLocaleDateString("ru", {
@@ -630,6 +712,21 @@ function renderMessages(scroll = true) {
       })
       .join("") ||
     `<div class="conversation-empty"><span>✧</span><h3>${filter ? "Ничего не найдено" : "У каждого разговора есть начало."}</h3><p>${filter ? "Попробуйте другой запрос." : "Пусть этим началом будет ваше «привет»."}</p></div>`;
+  if (!filter && all.length > visible.length) {
+    html =
+      `<button id="load-older" class="load-older">Загрузить предыдущие (${all.length - visible.length})</button>` +
+      html;
+  }
+  reconcileMessages(root, html);
+  if ($("#load-older")) {
+    $("#load-older").onclick = () => {
+      const height = area.scrollHeight,
+        top = area.scrollTop;
+      S.historyLimit += 60;
+      renderMessages(false);
+      area.scrollTop = top + area.scrollHeight - height;
+    };
+  }
   $$("[data-options]", root).forEach(
     (b) => (b.onclick = () => messageMenu(b.dataset.options)),
   );
@@ -637,6 +734,29 @@ function renderMessages(scroll = true) {
     const a = $("#message-area");
     a.scrollTop = a.scrollHeight;
   }
+}
+function reconcileMessages(root, html) {
+  const template = document.createElement("template");
+  template.innerHTML = html;
+  const byID = new Map(
+    [...root.querySelectorAll("[data-mid]")].map((node) => [
+      node.dataset.mid,
+      node,
+    ]),
+  );
+  const desired = [...template.content.children],
+    keep = new Set();
+  desired.forEach((next, index) => {
+    const current = next.dataset.mid
+      ? byID.get(next.dataset.mid)
+      : root.children[index];
+    const node =
+      current && current.outerHTML === next.outerHTML ? current : next;
+    keep.add(node);
+    if (root.children[index] !== node)
+      root.insertBefore(node, root.children[index] || null);
+  });
+  for (const node of [...root.children]) if (!keep.has(node)) node.remove();
 }
 async function publish(kind, peer, data) {
   return post("publish", {
@@ -703,14 +823,20 @@ async function sendFile(file) {
   );
 }
 async function sendMessage(type, meta, data = new Uint8Array(), peer = S.peer) {
+  if (S.blocked) throw Error(S.blocked.title);
   if (!peer) throw Error("Сначала выберите чат");
   S.busy = true;
   try {
     const group = peer.startsWith("#") ? S.vault.groups[peer.slice(1)] : null;
     if (group) meta = { ...meta, group: peer.slice(1) };
     const recipients = group
-      ? group.members.filter((n) => n !== S.profile.username)
+      ? group.members.filter(
+          (n) =>
+            n !== S.profile.username &&
+            !(directMqtt && A.isBanned(directMqtt.adminConfig, n)),
+        )
       : [peer];
+    if (!recipients.length) throw Error("В группе нет доступных получателей");
     const mid = C.id();
     const envs = [];
     for (const nick of recipients) {
@@ -759,6 +885,7 @@ async function flushOutbox() {
   flushing = true;
   try {
     for (const item of [...S.vault.outbox]) {
+      if (directMqtt && A.isBanned(directMqtt.adminConfig, item.peer)) continue;
       if (directMqtt && item.lastSent && Date.now() - item.lastSent < 60000)
         continue;
       try {
@@ -786,7 +913,11 @@ async function sendControl(type, meta, peer = S.peer) {
   const group = peer.startsWith("#") ? S.vault.groups[peer.slice(1)] : null;
   if (group) meta = { ...meta, group: peer.slice(1) };
   const recipients = group
-    ? group.members.filter((n) => n !== S.profile.username)
+    ? group.members.filter(
+        (n) =>
+          n !== S.profile.username &&
+          !(directMqtt && A.isBanned(directMqtt.adminConfig, n)),
+      )
     : [peer];
   for (const nick of recipients) {
     const p = await getProfile(nick);
@@ -821,6 +952,7 @@ async function markRead(peer) {
   renderList();
 }
 async function incoming(event) {
+  if (S.blocked || S.adminMode) return;
   const raw = C.un64(event.body);
   const parts = event.topic.split("/");
   const kind = parts[2],
@@ -831,6 +963,15 @@ async function incoming(event) {
     return;
   }
   if (kind === "stories") {
+    if (!raw.length) {
+      delete S.vault.stories[nick];
+      return;
+    }
+    if (directMqtt && A.isBanned(directMqtt.adminConfig, nick)) return;
+    // The legacy server exposes public retained stories for all accounts. Do not
+    // turn unrelated authors into contacts or crowd friends out of the strip.
+    if (nick !== S.profile.username && !Object.hasOwn(S.vault.contacts, nick))
+      return;
     try {
       let s, data;
       if (raw[0] === 123) {
@@ -872,6 +1013,7 @@ async function incoming(event) {
     return;
   }
   const env = JSON.parse(C.text.decode(raw));
+  if (directMqtt && A.isBanned(directMqtt.adminConfig, env.from)) return;
   if (env.v !== 3 || env.to !== S.profile.username || !validNick(env.from))
     return;
   const p = await getProfile(env.from);
@@ -1026,12 +1168,26 @@ async function incoming(event) {
   if (
     !m.read &&
     S.vault.settings.notifications &&
+    "Notification" in window &&
     Notification.permission === "granted"
-  )
-    new Notification(name(peer), {
-      body: "Новое зашифрованное сообщение",
-      icon: "/icon.png",
-    });
+  ) {
+    closeNotifications(peer);
+    try {
+      const notification = new Notification(name(peer), {
+        body: "Новое зашифрованное сообщение",
+        icon: "/icon.png",
+        tag: "catchat-" + peer,
+      });
+      notification.onclick = () => {
+        window.focus();
+        if (!S.blocked && !S.adminMode) safe(() => openChat(peer))();
+        notification.close();
+      };
+      S.notifications.set(peer, notification);
+    } catch {
+      /* Some mobile browsers require a service worker; do not lose messages. */
+    }
+  }
 }
 async function poll(generation) {
   let cycles = 0;
@@ -1069,7 +1225,7 @@ async function poll(generation) {
           $("#message-area").clientHeight <
           150;
       if (result.events.length) renderMessages(nearBottom);
-      if (cycles++ % 15 === 0) {
+      if (!S.blocked && cycles++ % 15 === 0) {
         await status(true);
         await flushOutbox();
       }
@@ -1108,6 +1264,7 @@ function messageMenu(mid) {
     "Сообщение",
     `<div class="reaction-picker">${["👍", "❤️", "😂", "😮", "😢", "🔥", "🙏", "👎"].map((e) => `<button data-react="${e}">${e}</button>`).join("")}</div><div class="menu-list"><button id="reply-action">Ответить ↩</button>${m.type === "text" ? '<button id="copy-action">Скопировать текст</button>' : ""}${mine && m.type === "text" ? '<button id="edit-action">Изменить</button>' : ""}${m.failed ? '<button id="retry-action">Повторить отправку</button>' : ""}${mine ? '<button class="danger" id="delete-action">Удалить для всех</button>' : ""}</div>`,
     (d) => {
+      d.classList.add("message-sheet");
       $$("[data-react]", d).forEach(
         (b) =>
           (b.onclick = safe(async () => {
@@ -1334,7 +1491,7 @@ function settings() {
   const p = S.profile;
   modal(
     "Настройки",
-    `<form id="profile-form"><div class="profile-edit">${avatar(p, "large")}<div><strong>@${esc(p.username)}</strong><label class="text-button">Изменить фото<input type="file" id="avatar-file" accept="image/jpeg,image/png,image/webp" hidden></label></div></div><label>Имя<input name="name" value="${esc(p.name)}" maxlength="80" required></label><label>О себе<textarea name="bio" maxlength="300" placeholder="Пару слов о вас…">${esc(p.bio || "")}</textarea></label><button class="primary full">Сохранить профиль</button><p class="form-error" id="profile-error"></p></form><div class="settings-section"><h3>Как вам удобно</h3><label class="setting-row"><span>Отправлять отметки о прочтении</span><input id="read-setting" type="checkbox" ${S.vault.settings.read ? "checked" : ""}></label><label class="setting-row"><span>Показывать «печатает»</span><input id="typing-setting" type="checkbox" ${S.vault.settings.typing ? "checked" : ""}></label><label class="setting-row"><span>Уведомления в браузере</span><input id="notification-setting" type="checkbox" ${S.vault.settings.notifications ? "checked" : ""}></label><button class="setting-row" id="theme-setting"><span>Сменить светлую / тёмную тему</span>${icon("sun")}</button></div><div class="menu-list"><button id="backup">${icon("download")} Скачать зашифрованную копию</button><label class="import-label">Импортировать копию<input id="restore" type="file" accept=".json" hidden></label><button id="terms-setting">Конфиденциальность и условия</button><button id="logout" class="danger">${icon("logout")} Выйти из аккаунта</button></div>${downloadsHTML()}<p class="tiny-note">CatChat Web · ${esc(S.config.transport)}<br>Ключи открыты только в памяти вкладки. История зашифрована в этом браузере. При выходе она сохраняется.</p>`,
+    `<form id="profile-form"><div class="profile-edit">${avatar(p, "large")}<div><strong>@${esc(p.username)}</strong><label class="text-button">Изменить фото<input type="file" id="avatar-file" accept="image/jpeg,image/png,image/webp" hidden></label></div></div><label>Имя<input name="name" value="${esc(p.name)}" maxlength="80" required></label><label>О себе<textarea name="bio" maxlength="300" placeholder="Пару слов о вас…">${esc(p.bio || "")}</textarea></label><button class="primary full">Сохранить профиль</button><p class="form-error" id="profile-error"></p></form><div class="settings-section"><h3>Как вам удобно</h3><label class="setting-row"><span>Отправлять отметки о прочтении</span><input id="read-setting" type="checkbox" ${S.vault.settings.read ? "checked" : ""}></label><label class="setting-row"><span>Показывать «печатает»</span><input id="typing-setting" type="checkbox" ${S.vault.settings.typing ? "checked" : ""}></label><label class="setting-row"><span>Уведомления в браузере</span><input id="notification-setting" type="checkbox" ${S.vault.settings.notifications ? "checked" : ""}></label><button class="setting-row" id="theme-setting"><span>Сменить светлую / тёмную тему</span>${icon("sun")}</button><label class="setting-row"><span>Цвет оформления</span><select id="accent-setting"><option value="default">Зелёный</option><option value="blue">Синий</option><option value="violet">Фиолетовый</option><option value="orange">Оранжевый</option></select></label><label class="setting-row"><span>Логотип в цвет темы</span><input id="logo-tint-setting" type="checkbox"></label><button id="test-notification" class="setting-row">Проверить уведомления</button></div><div class="menu-list"><button id="backup">${icon("download")} Скачать зашифрованную копию</button><label class="import-label">Импортировать копию<input id="restore" type="file" accept=".json" hidden></label><button id="terms-setting">Конфиденциальность и условия</button><button id="logout" class="danger">${icon("logout")} Выйти из аккаунта</button></div>${downloadsHTML()}<p class="tiny-note"><button type="button" id="web-version">CatChat ${A.APP_VERSION} Web</button> · ${esc(S.config.transport)}<br>Ключи открыты только в памяти вкладки. История зашифрована в этом браузере. При выходе она сохраняется.</p>`,
     (d) => {
       let avatarData = p.avatar_b64;
       $("#avatar-file", d).onchange = safe(async (e) => {
@@ -1414,6 +1571,44 @@ function settings() {
         await save();
       });
       $("#theme-setting", d).onclick = toggleTheme;
+      $("#accent-setting", d).value =
+        localStorage.getItem("catchat-accent") || "default";
+      $("#accent-setting", d).onchange = (event) => {
+        localStorage.setItem("catchat-accent", event.target.value);
+        applyAppearance();
+      };
+      $("#logo-tint-setting", d).checked =
+        localStorage.getItem("catchat-logo-tint") === "true";
+      $("#logo-tint-setting", d).onchange = (event) => {
+        localStorage.setItem("catchat-logo-tint", String(event.target.checked));
+        applyAppearance();
+      };
+      $("#test-notification", d).onclick = safe(async () => {
+        if (!("Notification" in window))
+          throw Error("Этот браузер не поддерживает системные уведомления");
+        const permission = await Notification.requestPermission();
+        if (permission !== "granted")
+          throw Error("Разрешите уведомления в настройках браузера");
+        try {
+          new Notification("CatChat", {
+            body: "Уведомления включены",
+            icon: "/icon.png",
+            tag: "catchat-test",
+          });
+        } catch {
+          throw Error(
+            "Браузер не поддерживает уведомления из вкладки. На телефоне используйте APK; уведомления при закрытом сайте не гарантируются.",
+          );
+        }
+      });
+      let taps = 0,
+        lastTap = 0;
+      $("#web-version", d).onclick = () => {
+        if (!directMqtt) return;
+        if (Date.now() - lastTap > 2500) taps = 0;
+        lastTap = Date.now();
+        if (++taps >= 7) askAdminPassword();
+      };
       $("#terms-setting", d).onclick = terms;
       $("#backup", d).onclick = safe(async () => {
         const backup = {
@@ -1453,10 +1648,15 @@ function settings() {
         if (!confirm("Заменить историю в этом браузере данными из копии?"))
           return;
         S.vault = vault;
+        if (directMqtt) {
+          S.vault.cursor = 0;
+          await directMqtt.watchPeers(Object.keys(S.vault.contacts));
+        }
         await save();
         d.close();
         S.peer = null;
         shell();
+        applyAdminState();
         toast("История восстановлена");
       });
       $("#logout", d).onclick = safe(async () => {
@@ -1472,6 +1672,7 @@ function settings() {
 }
 async function closeSession() {
   S.generation++;
+  closeNotifications();
   await saving.catch(() => {});
   if (S.recording) {
     S.recording.recorder.onstop = null;
@@ -1659,6 +1860,149 @@ function newGroup() {
     },
   );
 }
+function closeNotifications(peer) {
+  if (peer) {
+    S.notifications.get(peer)?.close();
+    S.notifications.delete(peer);
+  } else {
+    for (const n of S.notifications.values()) n.close();
+    S.notifications.clear();
+  }
+}
+function updateAuthPolicy() {
+  const note = $("#admin-auth-note");
+  if (!note || !directMqtt) return;
+  const cfg = directMqtt.adminConfig;
+  note.textContent = [
+    cfg.maintenance ? "Сейчас проводятся технические работы." : "",
+    !cfg.registration_open ? "Регистрация временно закрыта." : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+  note.hidden = !note.textContent;
+}
+function renderAnnouncement() {
+  if (S.adminMode || S.blocked || !S.vault) return;
+  let root = $("#announcement");
+  if (!root && $(".sidebar-head")) {
+    $(".sidebar-head").insertAdjacentHTML(
+      "afterend",
+      '<section id="announcement" class="announcement" aria-label="Объявление администратора" hidden></section>',
+    );
+    root = $("#announcement");
+  }
+  if (!root) return;
+  const ann = directMqtt?.adminConfig.announce;
+  root.hidden = !ann || S.vault.settings.announceSeen === ann.id;
+  if (root.hidden) return;
+  root.innerHTML = `<strong>${esc(ann.title)}</strong><p>${esc(ann.text)}</p><button id="dismiss-announcement" aria-label="Закрыть объявление">×</button>`;
+  $("#dismiss-announcement").onclick = () => {
+    S.vault.settings.announceSeen = ann.id;
+    save();
+    root.hidden = true;
+  };
+}
+function applyAdminState() {
+  if (!directMqtt || S.adminMode) return;
+  updateAuthPolicy();
+  if (!S.profile || !S.vault) return;
+  const reason = A.blockedReason(directMqtt.adminConfig, S.profile.username);
+  if (reason) {
+    const changed = JSON.stringify(S.blocked) !== JSON.stringify(reason);
+    S.blocked = reason;
+    if (!changed) return;
+    $("#modal").close();
+    closeNotifications();
+    if (S.recording) {
+      S.recording.recorder.onstop = null;
+      S.recording.recorder.stream.getTracks().forEach((t) => t.stop());
+      S.recording.recorder.stop();
+      clearTimeout(S.recording.timer);
+      S.recording = null;
+    }
+    S.peer = null;
+    S.reply = null;
+    app.className = "blocked-layout";
+    app.innerHTML = `<main class="blocked-card" id="blocked-screen"><div class="small-logo">${logo()}</div><h1>${esc(reason.title)}</h1><p>${esc(reason.text)}</p><p class="muted">Изменения статуса применяются автоматически, пока вкладка открыта.</p><button id="blocked-logout" class="primary">Выйти из аккаунта</button><button id="blocked-admin" class="setting-row">Режим разработчика</button>${reason.kind === "update" ? '<button id="blocked-reload" class="setting-row">Проверить обновление сайта</button>' + downloadsHTML() : ""}</main>`;
+    $("#blocked-logout").onclick = safe(async () => {
+      await post("logout", {});
+      await closeSession();
+    });
+    $("#blocked-admin").onclick = askAdminPassword;
+    $("#blocked-reload")?.addEventListener("click", () => location.reload());
+  } else {
+    if (S.blocked) {
+      S.blocked = null;
+      shell();
+    }
+    renderAnnouncement();
+    renderList();
+    renderStories();
+    if ($("#peer-status") && S.peer)
+      $("#peer-status").textContent = statusText(S.peer);
+  }
+}
+function askAdminPassword() {
+  modal(
+    "Режим разработчика",
+    '<form id="admin-password-form"><label>Пароль администратора<input name="password" type="password" autocomplete="off" required></label><p class="form-error" id="admin-password-error"></p><button class="primary full">Открыть панель</button></form>',
+    (d) => {
+      $("#admin-password-form", d).onsubmit = async (e) => {
+        e.preventDefault();
+        const b = $(".primary", d);
+        b.disabled = true;
+        const password = new FormData(e.target).get("password");
+        e.target.reset();
+        try {
+          await openAdmin(password);
+          d.close();
+        } catch (error) {
+          $("#admin-password-error", d).textContent = error.message;
+          b.disabled = false;
+        }
+      };
+    },
+  );
+}
+async function openAdmin(password) {
+  if (!directMqtt) throw Error("Админ-панель доступна в MQTT-сборке");
+  const ident = await A.adminIdentity(password);
+  S.generation++;
+  await status(false);
+  S.adminMode = true;
+  try {
+    await directMqtt.enterAdmin(ident);
+  } catch (error) {
+    await restoreAfterAdmin();
+    toast(error.message, true);
+    throw error;
+  }
+  $("#modal").close();
+  closeNotifications();
+  mountAdmin({ root: app, transport: directMqtt, onExit: restoreAfterAdmin });
+}
+async function restoreAfterAdmin() {
+  S.adminMode = false;
+  if (!S.profile) {
+    auth();
+    return;
+  }
+  try {
+    await directMqtt.start(S.profile.username);
+    await directMqtt.watchPeers(Object.keys(S.vault.contacts));
+    S.vault.cursor = 0;
+    S.blocked = null;
+    shell();
+    applyAdminState();
+    if (!S.blocked) await status(true);
+    poll(++S.generation);
+  } catch (error) {
+    await closeSession();
+    toast(error.message, true);
+  }
+}
+directMqtt?.onChange(applyAdminState);
+
 window.addEventListener("keydown", (e) => {
   if ((e.metaKey || e.ctrlKey) && e.key === "k") {
     e.preventDefault();

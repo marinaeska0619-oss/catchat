@@ -21,3 +21,9 @@ execFileSync(process.execPath, ["tests/browser.mjs"], {
   env,
   stdio: "inherit",
 });
+
+execFileSync(process.execPath, ["tests/admin.mjs"], {
+  cwd,
+  env,
+  stdio: "inherit",
+});

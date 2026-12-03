@@ -46,6 +46,11 @@ await mkdir(path.join(output, "static"), { recursive: true });
 await build({
   entryPoints: [path.join(here, "src/surge-entry.js")],
   bundle: true,
+  define: {
+    __CATCHAT_TEST_ADMIN_KEY__: test
+      ? JSON.stringify("ATAXOlyxRuE0+V7LjLr/UGYmNiRzzO7eEj5gRdM0h+s=")
+      : "undefined",
+  },
   minify: true,
   target: "es2022",
   platform: "browser",
