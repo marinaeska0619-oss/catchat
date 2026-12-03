@@ -35,6 +35,19 @@ def project_for_build(text, version):
     # The web checkout contains node_modules, test databases and public site config.
     # None of that belongs inside APK/EXE. Keep this working on native-only main too.
     text = re.sub(r'(?m)^exclude\s*=\s*\[', 'exclude = ["web", "tests", "native-dist", ', text, count=1)
+    # record_android needs API 23; the Flet 0.28.3 template otherwise uses 21.
+    android = re.search(r"(?ms)^\[tool\.flet\.android\][^\n]*\n.*?(?=^\[|\Z)", text)
+    if android:
+        section = android.group(0)
+        minimum = re.search(r"(?m)^min_sdk_version\s*=\s*(\d+)", section)
+        if minimum:
+            if int(minimum.group(1)) < 23:
+                section = section[:minimum.start(1)] + "23" + section[minimum.end(1):]
+        else:
+            section += "min_sdk_version = 23\n"
+        text = text[:android.start()] + section + text[android.end():]
+    else:
+        text += "\n[tool.flet.android]\nmin_sdk_version = 23\n"
     # record 5.x allows newer platform-interface 1.x releases with breaking
     # signatures; the old Flet recorder then fails even on Android/Windows
     # because Dart still compiles record_linux. Pin the coherent 5.2.1 suite.

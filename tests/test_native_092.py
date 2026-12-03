@@ -252,6 +252,7 @@ def test_build_metadata_matches_app_and_excludes_web():
     import tomllib
     config = tomllib.loads(prepared)
     assert config["project"]["version"] == "0.9.2"
+    assert config["tool"]["flet"]["android"]["min_sdk_version"] == 23
     overrides = config["tool"]["flet"]["flutter"]["pubspec"]["dependency_overrides"]
     assert overrides["record_platform_interface"] == "1.2.0"
     assert overrides["record_android"] == "1.3.1"
