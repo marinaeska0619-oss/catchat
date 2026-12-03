@@ -61,7 +61,7 @@ try:  # разрешение на уведомления (Android 13+)
     import flet_permission_handler as fph
 except Exception:
     fph = None
-APP_VERSION = "0.8.0"
+APP_VERSION = "0.9.0"
 
 #EMQX Cloud
 MQTT_HOST = os.getenv("CATCHAT_MQTT_HOST", "eebdf7ae.ala.asia-southeast1.emqxsl.com")
@@ -197,6 +197,7 @@ def t_inbox(nick): return f"{TOPIC_ROOT}/inbox/{nick}"
 def t_typing(nick): return f"{TOPIC_ROOT}/typing/{nick}"
 def t_status(nick): return f"{TOPIC_ROOT}/status/{nick}"
 def t_story(nick): return f"{TOPIC_ROOT}/stories/{nick}"
+T_ADMIN = f"{TOPIC_ROOT}/admin/config"  # подписанная админом конфигурация мессенджера (retained)
 
 def b64e(data: bytes) -> str:
     return base64.b64encode(data).decode("ascii")
@@ -1313,6 +1314,108 @@ def fetch_profiles(nicks, timeout=8.0, quiet=1.2):
             pass
 
 
+# =====================================================================
+#  РЕЖИМ РАЗРАБОТЧИКА / АДМИН-ПАНЕЛЬ
+# =====================================================================
+# Вход: ник «admin» + пароль администратора (или 7 нажатий на версию в «О приложении»).
+# Пароля в коде нет: из него scrypt-ом выводится ключ подписи Ed25519, а в коде лежит только его
+# ОТКРЫТАЯ часть. Все команды админа (бан, техработы, объявления…) подписываются этим ключом,
+# и каждое приложение проверяет подпись — подделать команду без пароля нельзя.
+ADMIN_NICK = "admin"
+RESERVED_NICKS = {"admin", "administrator", "admins", "root", "catchat", "support", "moderator", "system",
+                  "official", "developer"}
+ADMIN_SALT = b"catchat-admin-v1"
+ADMIN_SIGN_PUB = "udflj+dtolRzi8A+7slzjicMHBQO/IkbE1cmhLeNEsA="
+RELEASES_URL = "https://github.com/marinaeska0619-oss/catchat/releases"
+ADMIN_DEFAULT_CFG = {"rev": 0, "maintenance": False, "maintenance_text": "", "registration_open": True,
+                     "min_version": "", "announce": None, "bans": {}}
+
+
+def admin_identity(password):
+    """Ключ админа из пароля. None — если пароль неверный (открытый ключ не совпал)."""
+    try:
+        seed = Scrypt(salt=ADMIN_SALT, length=32, n=2 ** 15, r=8, p=1).derive((password or "").encode("utf-8"))
+        pub = b64e(_pub_raw(ed25519.Ed25519PrivateKey.from_private_bytes(seed).public_key()))
+    except Exception:
+        return None
+    if not hmac.compare_digest(pub, ADMIN_SIGN_PUB):
+        return None
+    return {"sign_priv": b64e(seed), "sign_pub": pub}
+
+
+def admin_cfg_body(cfg):
+    return {k: v for k, v in cfg.items() if k != "sig"}
+
+
+def sign_admin_cfg(cfg, admin_ident):
+    cfg = dict(cfg)
+    cfg["type"] = "catchat-admin"
+    cfg["sig"] = sign_bytes(admin_ident, canonical(admin_cfg_body(cfg)))
+    return cfg
+
+
+def verify_admin_cfg(cfg):
+    return (isinstance(cfg, dict) and cfg.get("type") == "catchat-admin" and isinstance(cfg.get("rev"), int)
+            and isinstance(cfg.get("sig"), str)
+            and verify_bytes(ADMIN_SIGN_PUB, cfg["sig"], canonical(admin_cfg_body(cfg))))
+
+
+def normalize_admin_cfg(cfg):
+    out = dict(ADMIN_DEFAULT_CFG)
+    out.update({k: v for k, v in (cfg or {}).items() if k in ADMIN_DEFAULT_CFG or k in ("sig", "type", "ts")})
+    if not isinstance(out.get("bans"), dict):
+        out["bans"] = {}
+    if out.get("announce") is not None and not isinstance(out["announce"], dict):
+        out["announce"] = None
+    return out
+
+
+def version_tuple(v):
+    parts = []
+    for x in str(v or "").strip().split("."):
+        m = re.match(r"\d+", x)
+        parts.append(int(m.group()) if m else 0)
+    return tuple(parts + [0] * (3 - len(parts)))[:3] if parts else (0, 0, 0)
+
+
+def fetch_admin_cfg(timeout=4.0):
+    """Разово прочитать конфигурацию админа с брокера (для экрана входа). None — если её нет/нет связи."""
+    got = {}
+    done = threading.Event()
+
+    def on_connect(c, u, f, rc, p=None):
+        c.subscribe(T_ADMIN, 1)
+
+    def on_subscribe(c, u, mid, rc_list, p=None):
+        threading.Timer(1.2, done.set).start()  # retained приходит сразу; если нет за 1.2 с — его нет
+
+    def on_message(c, u, msg):
+        if msg.topic == T_ADMIN and msg.payload:
+            try:
+                cfg = json.loads(msg.payload.decode("utf-8"))
+                if verify_admin_cfg(cfg):
+                    got["cfg"] = cfg
+            except Exception:
+                pass
+        done.set()
+
+    c = new_client()
+    try:
+        c.on_connect, c.on_subscribe, c.on_message = on_connect, on_subscribe, on_message
+        c.connect(MQTT_HOST, MQTT_PORT, 10)
+        c.loop_start()
+        done.wait(timeout)
+        return got.get("cfg")
+    except Exception:
+        return None
+    finally:
+        try:
+            c.loop_stop()
+            c.disconnect()
+        except Exception:
+            pass
+
+
 def claim_profile(profile):
     """Публикует подписанный профиль в реестр. True — если брокер подтвердил приём."""
     c = new_client()
@@ -2124,7 +2227,9 @@ def main(page: ft.Page):
                 lbl.color = T["muted"]
             safe_update()
             return
-        if typing_until.get(peer, 0) > time.time():
+        if is_banned(peer):
+            lbl.value, lbl.color = "заблокирован администратором", T["danger"]
+        elif typing_until.get(peer, 0) > time.time():
             lbl.value, lbl.color = "печатает…", T["link"]
         elif state["peer_online"].get(peer):
             lbl.value, lbl.color = "в сети", T["online"]
@@ -2230,7 +2335,7 @@ def main(page: ft.Page):
                 return
             state["net"] = "online"
             topics = [(t_inbox(my_nick), 1), (t_typing(my_nick), 0), (t_story(my_nick), 0),
-                      (t_registry(my_nick), 1)]  # свой профиль — чтобы заметить подмену/удаление и восстановить
+                      (t_registry(my_nick), 1), (T_ADMIN, 1)]  # свой профиль — чтобы заметить подмену/удаление и восстановить
             for peer in set(store.chat_peers()) | {c["nick"] for c in store.contacts()}:
                 if valid_nick(peer):
                     topics += [(t_status(peer), 1), (t_story(peer), 0), (t_registry(peer), 1)]
@@ -2259,6 +2364,8 @@ def main(page: ft.Page):
             nick = topic.rsplit("/", 1)[-1]
             if topic == t_inbox(my_nick):
                 q.put(("inbox", msg.payload, 0))
+            elif topic == T_ADMIN:
+                q.put(("admin", msg.payload))
             elif topic == t_typing(my_nick):
                 q.put(("typing", msg.payload))
             elif topic.startswith(f"{TOPIC_ROOT}/status/"):
@@ -2320,6 +2427,8 @@ def main(page: ft.Page):
                     handle_story(item[1], item[2])
                 elif kind == "profile":
                     handle_profile(item[1], item[2])
+                elif kind == "admin":
+                    handle_admin_payload(item[1])
             except Exception:
                 traceback.print_exc()
 
@@ -2386,7 +2495,7 @@ def main(page: ft.Page):
     def heal_own_profile(payload):
         """Пароль брокера общий, поэтому кто угодно может стереть или подменить запись в реестре.
         Мы подписаны на свой профиль: если там пусто или чужой ключ — сразу публикуем свой заново."""
-        if state.get("deleting") or not state["user"] or not state["identity"]:
+        if state.get("deleting") or not state["user"] or not state["identity"] or is_banned(me()):
             return
         ok = False
         if payload:
@@ -2562,6 +2671,8 @@ def main(page: ft.Page):
         sender = env.get("from")
         if not valid_nick(sender) or sender == me():
             return
+        if is_banned(sender):
+            return  # заблокирован администратором — сообщения не принимаем
         contact = get_peer_keys(sender)
         if contact == "ERROR":
             q_now = state["queue"]
@@ -2839,7 +2950,12 @@ def main(page: ft.Page):
     threading.Thread(target=outbox_loop, daemon=True).start()
 
     def send_outgoing(peer, mtype, text=None, filename=None, data=b"", meta=None):
+        if not is_group(peer) and is_banned(peer):
+            show_notify("Пользователь заблокирован администратором", error=True)
+            return False
         recipients = peer_recipients(peer)
+        if recipients and is_group(peer):
+            recipients = [r for r in recipients if not is_banned(r)]
         if recipients is None:
             show_notify("Ты больше не участник этой группы" if is_group(peer)
                         else "Нет ключей собеседника. Найди его заново через поиск.", error=True)
@@ -4621,6 +4737,8 @@ def main(page: ft.Page):
     def enter_app():
         start_mqtt()
         render_chats_list()
+        if blocked_reason():
+            apply_admin_effects()  # бан / техработы / старая версия — по последней известной конфигурации
         ask_notification_permission()
         page.run_thread(refresh_contacts)
 
@@ -5302,12 +5420,28 @@ def main(page: ft.Page):
         ]
 
     # ---------------- о приложении
+    dev_taps = {"n": 0, "t": 0.0}
+
+    def version_tap(e):
+        """Как в Android: 7 нажатий на версию → «Режим разработчика»."""
+        now = time.time()
+        dev_taps["n"] = dev_taps["n"] + 1 if now - dev_taps["t"] < 1.5 else 1
+        dev_taps["t"] = now
+        left = 7 - dev_taps["n"]
+        if left <= 0:
+            dev_taps["n"] = 0
+            ask_admin_password(lambda: render_settings_screen("about"))
+        elif left <= 3:
+            show_notify(f"До режима разработчика: {left}")
+
     def settings_about():
         return [
             ft.Container(content=ft.Column([
                 app_logo(80),
                 ft.Text("CatChat", size=24, weight=ft.FontWeight.BOLD, color=T["text"]),
-                ft.Text(f"Версия {APP_VERSION}", size=13, color=T["muted"]),
+                ft.Container(content=ft.Text(f"Версия {APP_VERSION}", size=13, color=T["muted"]),
+                             on_click=version_tap, padding=ft.padding.symmetric(horizontal=10, vertical=4),
+                             border_radius=10),
             ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=6),
                 bgcolor=T["card"], border_radius=18, padding=20),
             section("Информация", [
@@ -6084,6 +6218,40 @@ def main(page: ft.Page):
             icon_btn(ft.Icons.SETTINGS_OUTLINED, lambda e: render_settings_screen(), "Настройки"),
         ])
 
+        # ---- объявление администратора (плашка сверху, закрывается у каждого отдельно)
+        ann_box = ft.Container(visible=False, padding=ft.padding.only(left=10, right=10, top=8, bottom=2),
+                               bgcolor=T["panel"])
+
+        def fill_announce():
+            ann = admin_cfg.get("announce") or None
+            if not ann or store.kv_get("announce_seen") == ann.get("id"):
+                ann_box.visible = False
+                return
+
+            def dismiss(e, aid=ann.get("id")):
+                store.kv_set("announce_seen", aid)
+                ann_box.visible = False
+                safe_update()
+            ann_box.visible = True
+            ann_box.content = ft.Container(
+                content=ft.Row([
+                    ft.Container(content=ft.Icon(ft.Icons.CAMPAIGN_ROUNDED, color="white", size=20), width=36,
+                                 height=36, border_radius=12, bgcolor=T["accent"], alignment=ft.alignment.center),
+                    ft.Column([
+                        ft.Text(ann.get("title") or "Объявление CatChat", size=14, weight=ft.FontWeight.BOLD,
+                                color=T["text"]),
+                        ft.Text(ann.get("text") or "", size=13, color=T["text"], selectable=True,
+                                visible=bool(ann.get("text"))),
+                    ], spacing=2, expand=True, tight=True),
+                    ft.IconButton(icon=ft.Icons.CLOSE_ROUNDED, icon_size=18, icon_color=T["muted"], tooltip="Скрыть",
+                                  on_click=dismiss),
+                ], spacing=10, vertical_alignment=ft.CrossAxisAlignment.START),
+                bgcolor=ft.Colors.with_opacity(0.14, T["accent"]), border_radius=16,
+                padding=ft.padding.only(left=10, top=10, bottom=10, right=2),
+                border=ft.border.all(1, ft.Colors.with_opacity(0.3, T["accent"])))
+
+        fill_announce()
+
         # ---- истории
         stories_row = ft.Row(scroll=ft.ScrollMode.AUTO, spacing=14)
 
@@ -6236,13 +6404,14 @@ def main(page: ft.Page):
         def refresh_in_place():
             """Обновить список, не пересобирая экран: на телефоне это в разы дешевле, чем page.clean()+add."""
             reload_contacts()
+            fill_announce()
             fill_stories()
             reload_items()
             fill_list()
 
         ui["chats_refresh"] = refresh_in_place
 
-        col = ft.Column([header, search_box, stories_bar, wallpaper_wrap(chats_col, for_list=True)],
+        col = ft.Column([header, ann_box, search_box, stories_bar, wallpaper_wrap(chats_col, for_list=True)],
                         spacing=0, expand=True)
         fab = 52 if wide else 58
         new_btn = ft.Container(content=ft.Icon(ft.Icons.EDIT_OUTLINED, color="white", size=22 if wide else 24),
@@ -6252,6 +6421,582 @@ def main(page: ft.Page):
                                shadow=ft.BoxShadow(blur_radius=10, color=ft.Colors.with_opacity(0.35, "black"),
                                                    offset=ft.Offset(0, 3)))
         return ft.Stack([col, new_btn], expand=True)
+
+    # ------------------------------------------------------------ режим разработчика: конфигурация от админа
+    def load_admin_cfg():
+        cfg = store.kv_get("admin_cfg")
+        return normalize_admin_cfg(cfg) if verify_admin_cfg(cfg) else dict(ADMIN_DEFAULT_CFG)
+
+    admin_cfg: dict[str, Any] = load_admin_cfg()
+
+    def accept_admin_cfg(cfg):
+        """Принять подписанную конфигурацию, если она новее текущей. True — если что-то поменялось."""
+        if not verify_admin_cfg(cfg) or cfg["rev"] <= admin_cfg.get("rev", 0):
+            return False
+        store.kv_set("admin_cfg", cfg)
+        admin_cfg.clear()
+        admin_cfg.update(normalize_admin_cfg(cfg))
+        return True
+
+    def is_banned(nick):
+        return isinstance(nick, str) and nick in (admin_cfg.get("bans") or {})
+
+    def blocked_reason():
+        """(вид, заголовок, текст) — если пользоваться приложением сейчас нельзя."""
+        u = state.get("user")
+        if u and is_banned(u["username"]):
+            why = (admin_cfg["bans"].get(u["username"]) or {}).get("reason") or "нарушение правил"
+            return "ban", "Аккаунт заблокирован", f"Администратор CatChat заблокировал @{u['username']}.\nПричина: {why}"
+        if admin_cfg.get("min_version") and version_tuple(APP_VERSION) < version_tuple(admin_cfg["min_version"]):
+            return ("update", "Нужно обновить CatChat",
+                    f"Эта версия ({APP_VERSION}) больше не поддерживается. Установи версию "
+                    f"{admin_cfg['min_version']} или новее.")
+        if admin_cfg.get("maintenance"):
+            return ("maintenance", "Технические работы",
+                    admin_cfg.get("maintenance_text") or "Мессенджер ненадолго недоступен. Скоро всё заработает!")
+        return None
+
+    def apply_admin_effects():
+        """Вызывается при новой конфигурации: блок/разблок экрана, баннер объявления, метки «заблокирован»."""
+        with render_lock:
+            if not state.get("user") or state["screen"] in ("auth", "admin"):
+                return
+            r = blocked_reason()
+            if r and state["screen"] != "blocked":
+                render_blocked(*r)
+            elif r and state["screen"] == "blocked" and state.get("blocked_kind") != r[0]:
+                render_blocked(*r)
+            elif not r and state["screen"] == "blocked":
+                render_chats_list()
+            elif not r:
+                refresh_chats_list()
+                refresh_chat_status()
+
+    def handle_admin_payload(payload):
+        if not payload:
+            return
+        try:
+            cfg = json.loads(payload.decode("utf-8"))
+        except Exception:
+            return
+        if accept_admin_cfg(cfg):
+            apply_admin_effects()
+
+    def render_blocked(kind, title, text):
+        close_layer(update=False)
+        state["screen"] = "blocked"
+        state["blocked_kind"] = kind
+        state["active_peer"] = None
+        chat_view["list"] = None
+        stop_voice()
+        begin_screen()
+        icon = {"ban": ft.Icons.BLOCK_ROUNDED, "update": ft.Icons.SYSTEM_UPDATE_ROUNDED}.get(
+            kind, ft.Icons.CONSTRUCTION_ROUNDED)
+        color = {"ban": T["danger"], "update": T["accent"]}.get(kind, "#F08A24")
+        actions = []
+        if kind == "update":
+            actions.append(primary_button("Скачать обновление", lambda e: page.launch_url(RELEASES_URL),
+                                          icon=ft.Icons.DOWNLOAD_ROUNDED, width=260))
+        if kind == "ban":
+            actions.append(primary_button("Выйти из аккаунта", lambda e: confirm(
+                "Выйти из аккаунта?", "Данные на этом устройстве будут удалены.", logout_and_wipe, yes_text="Выйти"),
+                icon=ft.Icons.LOGOUT, width=260, danger=True))
+        if kind == "maintenance":
+            actions.append(ft.Row([ft.ProgressRing(width=16, height=16, stroke_width=2, color=color),
+                                   ft.Text("Экран откроется сам, когда работы закончатся", size=12,
+                                           color=T["muted"])], tight=True, spacing=8))
+        actions.append(ft.TextButton("Режим разработчика", on_click=lambda e: ask_admin_password(
+            lambda: render_blocked(*(blocked_reason() or (kind, title, text)))),
+            style=ft.ButtonStyle(color=T["faint"])))
+        show_screen(ft.Container(
+            content=ft.Column([
+                app_logo(88, shadow=True),
+                ft.Container(height=6),
+                ft.Container(content=ft.Icon(icon, color="white", size=26), width=48, height=48, border_radius=24,
+                             bgcolor=color, alignment=ft.alignment.center),
+                ft.Text(title, size=22, weight=ft.FontWeight.BOLD, color=T["text"], text_align=ft.TextAlign.CENTER),
+                ft.Text(text, size=14, color=T["muted"], text_align=ft.TextAlign.CENTER),
+                ft.Container(height=6),
+                *actions,
+            ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, alignment=ft.MainAxisAlignment.CENTER,
+                spacing=10, tight=True, scroll=ft.ScrollMode.AUTO),
+            expand=True, alignment=ft.alignment.center, padding=ft.padding.only(left=28, right=28, top=TOP_PAD),
+            gradient=ft.LinearGradient(begin=ft.alignment.top_center, end=ft.alignment.bottom_center,
+                                       colors=[ft.Colors.with_opacity(0.18, color), T["bg"], T["bg"]])))
+
+    # ------------------------------------------------------------ админ-панель
+    admin_ctx: dict[str, Any] = {"ident": None, "client": None, "users": {}, "status": {}, "stories": set(),
+                                 "cfg": None, "net": "offline", "tab": "overview", "back": None, "timer": None,
+                                 "query": ""}
+
+    def ask_admin_password(back):
+        """Диалог «Режим разработчика»: пароль администратора → админ-панель."""
+        pwd = text_field(label="Пароль администратора", password=True, can_reveal_password=True, autofocus=True)
+        err = ft.Text("", size=12, color=T["danger"])
+        ring = ft.ProgressRing(width=18, height=18, stroke_width=2, visible=False)
+
+        def go(e=None):
+            ring.visible, err.value = True, ""
+            safe_update()
+
+            def work():
+                ident = admin_identity(pwd.value or "")
+                ring.visible = False
+                if not ident:
+                    err.value = "Неверный пароль"
+                    safe_update()
+                    return
+                close_dialog()
+                render_admin_panel(ident, back)
+            threading.Thread(target=work, daemon=True).start()
+
+        pwd.on_submit = go
+        open_dialog(ft.AlertDialog(
+            title=ft.Row([ft.Icon(ft.Icons.DEVELOPER_MODE_ROUNDED, color=T["accent"]),
+                          ft.Text("Режим разработчика", weight=ft.FontWeight.BOLD)], spacing=8),
+            content=ft.Column([ft.Text("Доступ только для администратора CatChat.", size=13, color=T["muted"]),
+                               pwd, ft.Row([ring, err], spacing=8)], tight=True, spacing=10, width=320),
+            actions=[ft.TextButton("Отмена", on_click=lambda e: close_dialog()),
+                     ft.TextButton("Войти", on_click=go)]))
+
+    def admin_schedule_refresh():
+        """Из MQTT-потока: перерисовать панель не чаще раза в 0.6 с."""
+        if admin_ctx["timer"] is not None:
+            return
+
+        def run():
+            admin_ctx["timer"] = None
+            with render_lock:
+                if state["screen"] == "admin" and admin_ctx.get("fill"):
+                    try:
+                        admin_ctx["fill"]()
+                        safe_update()
+                    except Exception:
+                        traceback.print_exc()
+        admin_ctx["timer"] = threading.Timer(0.6, run)
+        admin_ctx["timer"].daemon = True
+        admin_ctx["timer"].start()
+
+    def admin_start_client():
+        admin_stop_client()
+        admin_ctx.update({"users": {}, "status": {}, "stories": set(), "cfg": dict(admin_cfg)})
+
+        def on_connect(c, u, f, rc, p=None):
+            if getattr(rc, "is_failure", False):
+                admin_ctx["net"] = "offline"
+            else:
+                admin_ctx["net"] = "online"
+                c.subscribe([(f"{TOPIC_ROOT}/registry/+", 1), (f"{TOPIC_ROOT}/status/+", 1),
+                             (f"{TOPIC_ROOT}/stories/+", 0), (T_ADMIN, 1)])
+            admin_schedule_refresh()
+
+        def on_disconnect(c, u, f=None, rc=None, p=None):
+            admin_ctx["net"] = "connecting"
+            admin_schedule_refresh()
+
+        def on_message(c, u, msg):
+            topic, nick = msg.topic, msg.topic.rsplit("/", 1)[-1]
+            try:
+                if topic == T_ADMIN:
+                    if msg.payload:
+                        cfg = json.loads(msg.payload.decode("utf-8"))
+                        if verify_admin_cfg(cfg) and cfg["rev"] >= (admin_ctx["cfg"] or {}).get("rev", 0):
+                            admin_ctx["cfg"] = normalize_admin_cfg(cfg)
+                            accept_admin_cfg(cfg)
+                elif topic.startswith(f"{TOPIC_ROOT}/registry/"):
+                    if not msg.payload:
+                        admin_ctx["users"].pop(nick, None)
+                    else:
+                        prof = json.loads(msg.payload.decode("utf-8"))
+                        if isinstance(prof, dict):
+                            prof["_valid"] = bool(verify_profile(prof) and prof.get("username") == nick)
+                            admin_ctx["users"][nick] = prof
+                elif topic.startswith(f"{TOPIC_ROOT}/status/"):
+                    if msg.payload:
+                        admin_ctx["status"][nick] = json.loads(msg.payload.decode("utf-8"))
+                    else:
+                        admin_ctx["status"].pop(nick, None)
+                elif topic.startswith(f"{TOPIC_ROOT}/stories/"):
+                    (admin_ctx["stories"].add if msg.payload else admin_ctx["stories"].discard)(nick)
+            except Exception:
+                pass
+            admin_schedule_refresh()
+
+        c = new_client(f"catchat_admin_{device_id}_{uuid.uuid4().hex[:6]}")
+        c.on_connect, c.on_disconnect, c.on_message = on_connect, on_disconnect, on_message
+        c.reconnect_delay_set(1, 15)
+        admin_ctx["client"] = c
+        admin_ctx["net"] = "connecting"
+        c.connect_async(MQTT_HOST, MQTT_PORT, MQTT_KEEPALIVE)
+        c.loop_start()
+
+    def admin_stop_client():
+        c = admin_ctx.get("client")
+        admin_ctx["client"] = None
+        if c is not None:
+            try:
+                c.loop_stop()
+                c.disconnect()
+            except Exception:
+                pass
+
+    def admin_publish(topic, payload, retain=True):
+        c = admin_ctx.get("client")
+        if c is None or admin_ctx["net"] != "online":
+            show_notify("Нет связи с брокером", error=True)
+            return False
+        try:
+            info = c.publish(topic, payload, qos=1, retain=retain)
+            info.wait_for_publish(6)
+            return info.is_published()
+        except Exception:
+            traceback.print_exc()
+            return False
+
+    def admin_update_cfg(mutate, done_text="Сохранено и разослано всем"):
+        """Изменить конфигурацию, подписать ключом админа и разослать (retained)."""
+        cur = normalize_admin_cfg(admin_ctx["cfg"] or admin_cfg)
+        new = json.loads(json.dumps(admin_cfg_body(cur)))
+        mutate(new)
+        new["rev"] = max(int(cur.get("rev", 0)) + 1, int(time.time() * 1000))
+        new["ts"] = int(time.time())
+        signed = sign_admin_cfg(new, admin_ctx["ident"])
+
+        def work():
+            if admin_publish(T_ADMIN, json.dumps(signed, ensure_ascii=False).encode("utf-8")):
+                admin_ctx["cfg"] = normalize_admin_cfg(signed)
+                if accept_admin_cfg(signed):
+                    apply_admin_effects()
+                show_notify(done_text)
+                admin_schedule_refresh()
+            else:
+                show_notify("Не удалось отправить — проверь соединение", error=True)
+        threading.Thread(target=work, daemon=True).start()
+
+    def admin_exit():
+        admin_stop_client()
+        admin_ctx["ident"] = None
+        admin_ctx["fill"] = None
+        back = admin_ctx.get("back") or render_auth_screen
+        admin_ctx["back"] = None
+        back()
+
+    def fmt_seen(ts):
+        if not ts:
+            return "давно"
+        d = time.time() - ts
+        if d < 60:
+            return "только что"
+        if d < 3600:
+            return f"{int(d // 60)} мин назад"
+        if d < 86400:
+            return f"{int(d // 3600)} ч назад"
+        return datetime.fromtimestamp(ts).strftime("%d.%m.%Y")
+
+    def admin_user_dialog(nick):
+        prof = admin_ctx["users"].get(nick) or {"username": nick}
+        cfg = normalize_admin_cfg(admin_ctx["cfg"] or admin_cfg)
+        banned = nick in cfg["bans"]
+        st = admin_ctx["status"].get(nick) or {}
+        reason = text_field(label="Причина блокировки", value="", visible=not banned)
+
+        def do_ban(e):
+            close_dialog()
+            why = (reason.value or "").strip()[:200] or "нарушение правил"
+            admin_update_cfg(lambda c: c["bans"].__setitem__(nick, {"reason": why, "ts": int(time.time())}),
+                             f"@{nick} заблокирован")
+
+        def do_unban(e):
+            close_dialog()
+            admin_update_cfg(lambda c: c["bans"].pop(nick, None), f"@{nick} разблокирован")
+
+        def do_clear_story(e):
+            close_dialog()
+            threading.Thread(target=lambda: show_notify(
+                "История удалена" if admin_publish(t_story(nick), b"") else "Не удалось", error=False),
+                daemon=True).start()
+
+        def do_delete():
+            def work():
+                ok = admin_publish(t_registry(nick), b"") and admin_publish(t_status(nick), b"")
+                admin_publish(t_story(nick), b"")
+                show_notify(f"@{nick} удалён из реестра" if ok else "Не удалось", error=not ok)
+            threading.Thread(target=work, daemon=True).start()
+
+        rows = [
+            ft.Row([make_admin_avatar(prof, 28),
+                    ft.Column([ft.Text(prof.get("name") or nick, size=18, weight=ft.FontWeight.BOLD, color=T["text"]),
+                               ft.Text(f"@{nick}", color=T["link"], size=13)], spacing=0, expand=True)], spacing=12),
+            ft.Text(prof.get("bio") or "", size=12, color=T["muted"], visible=bool(prof.get("bio"))),
+            ft.Text(("🟢 в сети" if st.get("online") else f"⚪ был(а) {fmt_seen(st.get('ts'))}")
+                    + f" · профиль обновлён {fmt_seen(prof.get('ts'))}", size=12, color=T["muted"]),
+        ]
+        if prof.get("enc_pub") and prof.get("sign_pub"):
+            rows.append(ft.Text("Отпечаток: " + fingerprint(prof["enc_pub"], prof["sign_pub"]), size=11,
+                                color=T["faint"], selectable=True, font_family="monospace"))
+        if not prof.get("_valid", True):
+            rows.append(ft.Text("⚠ Подпись профиля неверна — возможно, подделка", size=12, color=T["danger"]))
+        if banned:
+            b = cfg["bans"][nick]
+            rows.append(ft.Text(f"⛔ Заблокирован {fmt_seen(b.get('ts'))}: {b.get('reason') or '—'}", size=13,
+                                color=T["danger"]))
+        rows.append(reason)
+        actions = [ft.TextButton("Закрыть", on_click=lambda e: close_dialog())]
+        if nick in admin_ctx["stories"]:
+            actions.insert(0, ft.TextButton("Удалить историю", on_click=do_clear_story))
+        actions.insert(0, ft.TextButton("Удалить из реестра", style=ft.ButtonStyle(color=T["danger"]),
+                                        on_click=lambda e: (close_dialog(), confirm(
+                                            f"Удалить @{nick} из реестра?",
+                                            "Профиль исчезнет из поиска, ник освободится. Если пользователь не "
+                                            "заблокирован, его приложение может восстановить профиль при входе.",
+                                            do_delete, yes_text="Удалить"))))
+        actions.insert(0, ft.TextButton("Разблокировать", on_click=do_unban) if banned else
+                       ft.TextButton("Заблокировать", on_click=do_ban, style=ft.ButtonStyle(color=T["danger"])))
+        open_dialog(ft.AlertDialog(content=ft.Column(rows, tight=True, spacing=8, width=360,
+                                                     scroll=ft.ScrollMode.AUTO),
+                                   actions=actions, actions_alignment=ft.MainAxisAlignment.END))
+
+    def make_admin_avatar(prof, radius):
+        nick = prof.get("username") or "?"
+        b64 = prof.get("avatar_b64")
+        d = radius * 2
+        if b64 and isinstance(b64, str) and len(b64) < 400_000:
+            return ft.Container(content=ft.Image(src_base64=b64, width=d, height=d, fit=ft.ImageFit.COVER),
+                                width=d, height=d, border_radius=radius, clip_behavior=ft.ClipBehavior.ANTI_ALIAS)
+        name = (prof.get("name") or nick).strip() or nick
+        return ft.Container(content=ft.Text(name[:1].upper(), size=int(radius * 0.8), weight=ft.FontWeight.BOLD,
+                                            color="white"),
+                            width=d, height=d, border_radius=radius, alignment=ft.alignment.center,
+                            gradient=avatar_gradient(nick))
+
+    def render_admin_panel(ident, back=None):
+        """Админ-панель: статистика, пользователи (бан/разбан/удаление), объявления, техработы и версии."""
+        close_layer(update=False)
+        first = admin_ctx.get("ident") is None or state["screen"] != "admin"
+        admin_ctx["ident"] = ident
+        if back is not None:
+            admin_ctx["back"] = back
+        state["screen"] = "admin"
+        begin_screen()
+        if first or admin_ctx.get("client") is None:
+            admin_start_client()
+
+        net_dot = ft.Container(width=8, height=8, border_radius=4, bgcolor="#FFA726")
+        net_label = ft.Text("подключение…", size=12, color=T["muted"])
+        body = ft.Column(expand=True, spacing=14, scroll=ft.ScrollMode.AUTO)
+        tabs_row = ft.Row(spacing=6, scroll=ft.ScrollMode.AUTO)
+        TABS = [("overview", "Обзор", ft.Icons.INSIGHTS_ROUNDED), ("users", "Пользователи", ft.Icons.PEOPLE_ALT_ROUNDED),
+                ("announce", "Объявление", ft.Icons.CAMPAIGN_ROUNDED), ("control", "Управление", ft.Icons.TUNE_ROUNDED)]
+
+        def set_tab(t):
+            admin_ctx["tab"] = t
+            fill()
+            safe_update()
+
+        def stat(icon, value, label, color):
+            return ft.Container(
+                content=ft.Column([
+                    ft.Container(content=ft.Icon(icon, color="white", size=18), width=34, height=34, border_radius=10,
+                                 bgcolor=color, alignment=ft.alignment.center),
+                    ft.Text(str(value), size=26, weight=ft.FontWeight.BOLD, color=T["text"]),
+                    ft.Text(label, size=12, color=T["muted"]),
+                ], spacing=4, tight=True),
+                bgcolor=T["card"], border_radius=18, padding=14, col={"xs": 6, "md": 4, "lg": 3})
+
+        def user_row(nick):
+            prof = admin_ctx["users"].get(nick) or {"username": nick}
+            st = admin_ctx["status"].get(nick) or {}
+            cfg = normalize_admin_cfg(admin_ctx["cfg"] or admin_cfg)
+            badges = []
+            if nick in cfg["bans"]:
+                badges.append(ft.Container(content=ft.Text("БАН", size=10, color="white", weight=ft.FontWeight.BOLD),
+                                           bgcolor=T["danger"], border_radius=6,
+                                           padding=ft.padding.symmetric(horizontal=6, vertical=1)))
+            if not prof.get("_valid", True):
+                badges.append(ft.Icon(ft.Icons.GPP_BAD_OUTLINED, color=T["danger"], size=16, tooltip="Подпись неверна"))
+            if nick in admin_ctx["stories"]:
+                badges.append(ft.Icon(ft.Icons.AUTO_STORIES_OUTLINED, color=T["accent"], size=16, tooltip="Есть история"))
+            online = bool(st.get("online"))
+            return ft.Container(
+                content=ft.Row([
+                    ft.Stack([make_admin_avatar(prof, 22),
+                              ft.Container(width=11, height=11, border_radius=6, bgcolor=T["online"], right=0, bottom=0,
+                                           border=ft.border.all(2, T["card"]), visible=online)], width=44, height=44),
+                    ft.Column([
+                        ft.Row([ft.Text(prof.get("name") or nick, size=15, weight=ft.FontWeight.BOLD, color=T["text"],
+                                        max_lines=1, overflow=ft.TextOverflow.ELLIPSIS, expand=True), *badges],
+                               spacing=6),
+                        ft.Text(f"@{nick} · " + ("в сети" if online else f"был(а) {fmt_seen(st.get('ts'))}"),
+                                size=12, color=T["online"] if online else T["muted"], max_lines=1),
+                    ], spacing=1, expand=True),
+                    ft.Icon(ft.Icons.CHEVRON_RIGHT, color=T["faint"]),
+                ], spacing=12),
+                padding=ft.padding.symmetric(horizontal=12, vertical=8), border_radius=14, ink=True,
+                on_click=lambda e, n=nick: admin_user_dialog(n), data=f"user:{nick}")
+
+        def sorted_users():
+            def key(n):
+                st = admin_ctx["status"].get(n) or {}
+                return (not st.get("online"), -(st.get("ts") or 0), n)
+            return sorted(admin_ctx["users"].keys(), key=key)
+
+        def fill():
+            net = admin_ctx["net"]
+            net_dot.bgcolor = {"online": T["online"], "connecting": "#FFA726"}.get(net, T["danger"])
+            net_label.value = {"online": "брокер подключён", "connecting": "подключение…"}.get(net, "нет связи")
+            tab = admin_ctx["tab"]
+            tabs_row.controls = [
+                ft.Container(content=ft.Row([ft.Icon(ic, size=16, color="white" if t == tab else T["muted"]),
+                                             ft.Text(lbl, size=13, color="white" if t == tab else T["text"])],
+                                            spacing=6, tight=True),
+                             bgcolor=T["accent"] if t == tab else T["card"], border_radius=20, ink=True,
+                             padding=ft.padding.symmetric(horizontal=14, vertical=8),
+                             on_click=lambda e, tt=t: set_tab(tt), animate=ft.Animation(160))
+                for t, lbl, ic in TABS]
+            cfg = normalize_admin_cfg(admin_ctx["cfg"] or admin_cfg)
+            users = admin_ctx["users"]
+            online = sum(1 for n in users if (admin_ctx["status"].get(n) or {}).get("online"))
+            if tab == "overview":
+                state_txt = ("🛠 Идут техработы" if cfg["maintenance"] else "✅ Работает") + \
+                    ("" if cfg["registration_open"] else " · регистрация закрыта")
+                recent = sorted(users, key=lambda n: -((admin_ctx["status"].get(n) or {}).get("ts") or 0))[:6]
+                body.controls = [
+                    ft.ResponsiveRow([
+                        stat(ft.Icons.PEOPLE_ALT_ROUNDED, len(users), "пользователей", "#3E8EDE"),
+                        stat(ft.Icons.CIRCLE, online, "сейчас в сети", "#2FB67C"),
+                        stat(ft.Icons.AUTO_STORIES_ROUNDED, len(admin_ctx["stories"]), "активных историй", "#E05A9C"),
+                        stat(ft.Icons.BLOCK_ROUNDED, len(cfg["bans"]), "заблокировано", "#EF5350"),
+                    ], spacing=10, run_spacing=10),
+                    section("Состояние", [
+                        nav_row(ft.Icons.HEALTH_AND_SAFETY_OUTLINED, state_txt, "Режим мессенджера",
+                                color="#F08A24"),
+                        nav_row(ft.Icons.CAMPAIGN_OUTLINED, (cfg["announce"] or {}).get("title") or "Нет объявления",
+                                "Объявление для всех", color="#8E6CEF", on_click=lambda e: set_tab("announce")),
+                        nav_row(ft.Icons.SYSTEM_UPDATE_OUTLINED, cfg["min_version"] or "не задана",
+                                f"Минимальная версия · у тебя {APP_VERSION}", color="#1FB5C4",
+                                on_click=lambda e: set_tab("control")),
+                    ]),
+                    section("Недавняя активность", [user_row(n) for n in recent] or
+                            [ft.Container(content=ft.Text("Пока никого — данные приходят с брокера…",
+                                                          color=T["muted"]), padding=16)]),
+                ]
+            elif tab == "users":
+                q = (admin_ctx.get("query") or "").strip().lower()
+                search = text_field(hint_text="Поиск по нику или имени", prefix_icon=ft.Icons.SEARCH,
+                                    value=admin_ctx.get("query") or "", height=46,
+                                    content_padding=ft.padding.symmetric(horizontal=12, vertical=0))
+
+                def on_q(e):
+                    admin_ctx["query"] = search.value or ""
+                    lst.controls = rows_for(admin_ctx["query"])
+                    safe_update()
+
+                def rows_for(qq):
+                    qq = (qq or "").strip().lower()
+                    out = [user_row(n) for n in sorted_users()
+                           if not qq or qq in n or qq in str((users.get(n) or {}).get("name") or "").lower()]
+                    return out or [ft.Container(content=ft.Text("Никого не найдено", color=T["muted"]), padding=16)]
+                search.on_change = on_q
+                lst = ft.Column(rows_for(q), spacing=2)
+                body.controls = [search, ft.Container(content=lst, bgcolor=T["card"], border_radius=16, padding=4),
+                                 note(f"Всего: {len(users)} · в сети: {online}. Нажми на пользователя — "
+                                      f"блокировка, удаление истории или профиля.")]
+            elif tab == "announce":
+                ann = cfg["announce"] or {}
+                title = text_field(label="Заголовок", value=ann.get("title") or "", max_length=80)
+                text = text_field(label="Текст объявления", value=ann.get("text") or "", multiline=True,
+                                  min_lines=3, max_lines=8, max_length=1000)
+
+                def publish(e):
+                    if not (title.value or "").strip() and not (text.value or "").strip():
+                        show_notify("Напиши заголовок или текст", error=True)
+                        return
+                    a = {"id": uuid.uuid4().hex[:12], "title": (title.value or "").strip()[:80],
+                         "text": (text.value or "").strip()[:1000], "ts": int(time.time())}
+                    admin_update_cfg(lambda c: c.__setitem__("announce", a), "Объявление опубликовано")
+
+                body.controls = [
+                    section("Новое объявление", [ft.Container(content=ft.Column([title, text], spacing=10),
+                                                              padding=12)]),
+                    ft.Row([primary_button("Опубликовать для всех", publish, icon=ft.Icons.SEND_ROUNDED),
+                            ft.OutlinedButton("Снять объявление", icon=ft.Icons.DELETE_OUTLINE,
+                                              disabled=not cfg["announce"],
+                                              on_click=lambda e: admin_update_cfg(
+                                                  lambda c: c.__setitem__("announce", None), "Объявление снято"))],
+                           wrap=True, spacing=10),
+                    note("Объявление появится плашкой сверху списка чатов у всех пользователей "
+                         "(и у тех, кто зайдёт позже). Каждый может закрыть его у себя."),
+                ]
+                if ann:
+                    body.controls.insert(0, ft.Container(
+                        content=ft.Column([ft.Text("Сейчас показывается:", size=11, color=T["muted"]),
+                                           ft.Text(ann.get("title") or "", weight=ft.FontWeight.BOLD, color=T["text"]),
+                                           ft.Text(ann.get("text") or "", size=13, color=T["text"])], spacing=3),
+                        bgcolor=ft.Colors.with_opacity(0.14, T["accent"]), border_radius=14, padding=12))
+            elif tab == "control":
+                mt = text_field(label="Текст для пользователей во время техработ", value=cfg["maintenance_text"],
+                                multiline=True, min_lines=2, max_lines=4, max_length=300)
+                mv = text_field(label="Минимальная версия приложения", value=cfg["min_version"],
+                                hint_text=f"например {APP_VERSION}; пусто — без ограничения")
+
+                def save(e):
+                    v = (mv.value or "").strip()
+                    if v and not re.fullmatch(r"\d+(\.\d+){0,2}", v):
+                        show_notify("Версия в формате 1.2.3", error=True)
+                        return
+                    if v and version_tuple(v) > version_tuple(APP_VERSION):
+                        pass  # админ может требовать версию новее своей — это нормально
+                    txt = (mt.value or "").strip()[:300]
+                    admin_update_cfg(lambda c: c.update({"maintenance_text": txt, "min_version": v}))
+
+                def toggle(key):
+                    return lambda val: admin_update_cfg(lambda c: c.__setitem__(key, bool(val)))
+
+                def clear_stories():
+                    def work():
+                        n = sum(1 for nick in list(admin_ctx["stories"]) if admin_publish(t_story(nick), b""))
+                        show_notify(f"Удалено историй: {n}")
+                    threading.Thread(target=work, daemon=True).start()
+
+                body.controls = [
+                    section("Режим работы", [
+                        switch_row(ft.Icons.CONSTRUCTION_ROUNDED, "Технические работы",
+                                   "Все, кроме админа, видят экран техработ", cfg["maintenance"], toggle("maintenance"),
+                                   "#F08A24"),
+                        switch_row(ft.Icons.PERSON_ADD_ALT_1_OUTLINED, "Регистрация открыта",
+                                   "Выключи, чтобы новые аккаунты нельзя было создать", cfg["registration_open"],
+                                   toggle("registration_open"), "#2FB67C"),
+                    ]),
+                    section("Тексты и версии", [ft.Container(content=ft.Column([mt, mv], spacing=10), padding=12)]),
+                    ft.Row([primary_button("Сохранить и разослать", save, icon=ft.Icons.SAVE_ROUNDED)]),
+                    section("Опасная зона", [
+                        nav_row(ft.Icons.AUTO_DELETE_OUTLINED, "Удалить все истории",
+                                f"Сейчас активных: {len(admin_ctx['stories'])}", color=T["danger"],
+                                on_click=lambda e: confirm("Удалить все истории?",
+                                                           "Истории всех пользователей исчезнут с брокера.",
+                                                           clear_stories, yes_text="Удалить")),
+                    ]),
+                    note("Команды подписываются ключом администратора — приложения принимают их только с верной "
+                         "подписью. Блокировка и техработы действуют в официальном приложении CatChat."),
+                ]
+
+        admin_ctx["fill"] = fill
+        fill()
+        header = top_bar([
+            icon_btn(ft.Icons.ARROW_BACK, lambda e: admin_exit(), "Выйти из админ-панели (Esc)", color=T["text"]),
+            ft.Container(content=ft.Icon(ft.Icons.ADMIN_PANEL_SETTINGS_ROUNDED, color="white", size=20), width=36,
+                         height=36, border_radius=12, bgcolor=T["accent"], alignment=ft.alignment.center),
+            ft.Container(width=4),
+            ft.Column([ft.Text("Админ-панель", size=18, weight=ft.FontWeight.BOLD, color=T["text"]),
+                       ft.Row([net_dot, net_label], spacing=6)], spacing=0, expand=True),
+            icon_btn(ft.Icons.REFRESH_ROUNDED, lambda e: (admin_start_client(), set_tab(admin_ctx["tab"])),
+                     "Переподключиться"),
+        ])
+        show_screen(ft.Column([
+            header,
+            ft.Container(content=tabs_row, padding=ft.padding.only(left=12, right=12, top=10, bottom=2)),
+            ft.Container(content=body, expand=True, padding=ft.padding.only(left=12, right=12, top=8, bottom=8)),
+        ], spacing=0, expand=True))
 
     # ------------------------------------------------------------ вход / регистрация
 
@@ -6321,7 +7066,16 @@ def main(page: ft.Page):
                 return
             existing = res.get(nick)
 
+            cfg = fetch_admin_cfg(3.0)
+            if cfg and accept_admin_cfg(cfg):
+                pass
+            if is_banned(nick):
+                fail("Этот аккаунт заблокирован администратором.")
+                return
             if is_reg:
+                if not admin_cfg.get("registration_open", True):
+                    fail("Регистрация временно закрыта администратором.")
+                    return
                 if existing:
                     fail(f"@{nick} уже занят! Переключись на «Вход».")
                     return
@@ -6377,6 +7131,20 @@ def main(page: ft.Page):
             nick = (nick_field.value or "").strip().lstrip("@").lower()
             pwd = (pass_field.value or "").strip()
             name = (name_field.value or "").strip()
+            if nick == ADMIN_NICK and not is_reg:  # режим разработчика: вход в админ-панель
+                busy("Проверка ключа администратора…")
+
+                def admin_login():
+                    ident = admin_identity(pwd)
+                    if not ident:
+                        fail("Неверный пароль администратора!")
+                        return
+                    render_admin_panel(ident, render_auth_screen)
+                page.run_thread(admin_login)
+                return
+            if is_reg and nick in RESERVED_NICKS:
+                fail(f"@{nick} зарезервирован — выбери другой ник")
+                return
             if not valid_nick(nick):
                 fail("@user — минимум 3 латинские буквы или цифры!")
                 return
@@ -6446,6 +7214,9 @@ def main(page: ft.Page):
         if dialogs:
             return  # диалог закрывается сам
         scr = state["screen"]
+        if scr == "admin":
+            admin_exit()
+            return
         if scr == "chat" and chat_view.get("mode") and chat_view.get("set_mode"):
             chat_view["set_mode"](None)  # Esc сначала отменяет ответ/правку
         elif scr == "chat":
