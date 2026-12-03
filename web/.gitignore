@@ -8,4 +8,4 @@ __pycache__/
 *.db-shm
 *.db-wal
 surge-dist/
-catchat-surge.zip
+# catchat-surge.zip is intentionally versioned for direct GitHub download.
