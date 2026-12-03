@@ -77,14 +77,13 @@ MSG_TYPES = ("text", "image", "file", "gif", "video")
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".bmp")
 VIDEO_EXTS = (".mp4", ".mov", ".m4v", ".webm", ".mkv", ".3gp", ".avi")
 
-# Ключ GIPHY можно задать тремя способами (по приоритету):
-#   1) в приложении: Настройки → GIF (GIPHY) — хранится на устройстве;
-#   2) переменной окружения CATCHAT_GIPHY_KEY;
-#   3) прямо здесь, вместо пустой строки.
-# Бесплатный ключ: https://developers.giphy.com/dashboard/ → Create an App → API.
-# (Раньше тут стояла заглушка «ВАШ_КЛЮЧ_…» — она не пустая, поэтому поиск включался,
-#  но GIPHY отвечал 401/403 и GIF не работали.)
-GIPHY_API_KEY = os.getenv("CATCHAT_GIPHY_KEY", "").strip()
+# Ключ GIPHY (по приоритету):
+#   1) в приложении: Настройки → GIF (GIPHY) — свой ключ, хранится на устройстве;
+#   2) переменная окружения CATCHAT_GIPHY_KEY;
+#   3) встроенный ключ CatChat ниже — работает у всех пользователей «из коробки».
+# Ключ: https://developers.giphy.com/dashboard/ → Create an App → API.
+GIPHY_DEFAULT_KEY = "0zR23g8Kiwmshm0b66qGnQsV0aKT0Cso"
+GIPHY_API_KEY = (os.getenv("CATCHAT_GIPHY_KEY") or GIPHY_DEFAULT_KEY).strip()
 _GIPHY_KEY_RE = re.compile(r"[A-Za-z0-9]{16,64}")
 
 
@@ -3437,7 +3436,8 @@ def main(page: ft.Page):
                                expand=True, hint_text="32 символа латиницей")
         key_status = ft.Text("", size=12, color=T["muted"])
         if not saved_key and clean_giphy_key(GIPHY_API_KEY):
-            key_status.value = "Используется ключ из main.py / переменной окружения."
+            key_status.value = "Используется встроенный ключ CatChat — поиск GIF уже работает. " \
+                               "Свой ключ нужен, только если встроенный упрётся в лимит."
         elif saved_key:
             key_status.value = "Ключ сохранён. Нажми ✓, чтобы проверить его."
         key_ring = ft.ProgressRing(width=16, height=16, stroke_width=2, visible=False)
