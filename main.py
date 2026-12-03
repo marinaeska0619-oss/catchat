@@ -57,7 +57,11 @@ try:
     import flet_audio as fta
 except Exception:
     fta = None
-APP_VERSION = "0.7.2"
+try:  # разрешение на уведомления (Android 13+)
+    import flet_permission_handler as fph
+except Exception:
+    fph = None
+APP_VERSION = "0.8.0"
 
 #EMQX Cloud
 MQTT_HOST = os.getenv("CATCHAT_MQTT_HOST", "eebdf7ae.ala.asia-southeast1.emqxsl.com")
@@ -369,19 +373,222 @@ def logo_b64(side=256):
         return None
 
 
-@lru_cache(maxsize=8)
-def logo_file(side=128):
-    """Уменьшенная копия логотипа в кэше — на телефоне/ПК картинка берётся с диска, а не гоняется в base64."""
+# ---------------------------------------------------------------- логотип под тему
+LOGO_BASE_HUE = 268  # оттенок фиолетового в оригинальном icon.png
+
+
+def _hex_rgb(h):
+    h = h.lstrip("#")
+    return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
+
+
+def _hue_of(hex_color):
+    import colorsys
+    r, g, b = (c / 255 for c in _hex_rgb(hex_color))
+    return colorsys.rgb_to_hsv(r, g, b)[0] * 360
+
+
+def themed_logo_file(side=128, accent="#8E6CEF", light=False):
+    """Тот же логотип, перекрашенный под акцентный цвет темы; для светлой темы — светлый фон.
+    Готовые картинки кэшируются в CACHE_DIR (logo_<цвет>_<фон>_<размер>.png)."""
     try:
-        dst = os.path.join(CACHE_DIR, f"logo_{side}.png")
-        if not os.path.exists(dst) or os.path.getmtime(dst) < os.path.getmtime(ICON_PATH):
-            with Image.open(ICON_PATH) as im:
-                im = im.convert("RGB")
-                im.thumbnail((side, side), Image.LANCZOS)
-                im.save(dst, "PNG", optimize=True)
+        tag = f"{accent.lstrip('#').lower()}_{'l' if light else 'd'}_{side}"
+        dst = os.path.join(CACHE_DIR, f"logo_{tag}.png")
+        if os.path.exists(dst) and os.path.getmtime(dst) >= os.path.getmtime(ICON_PATH):
+            return dst
+        from PIL import ImageDraw, ImageFilter
+        with Image.open(ICON_PATH) as im:
+            base = im.convert("RGB")
+        base.thumbnail((side, side), Image.LANCZOS)
+        shift = int(round((_hue_of(accent) - LOGO_BASE_HUE) % 360 / 360 * 255))
+        h, sat, v = base.convert("HSV").split()
+        h = h.point(lambda x: (x + shift) % 256)
+        out = Image.merge("HSV", (h, sat, v)).convert("RGB")
+        if light:
+            # маска «фона»: заливка от углов по тёмным пикселям (котик-пузырь яркий, заливка в него не заходит)
+            mask = v.point(lambda x: 255 if x < 150 else 0).convert("L")
+            fill = Image.new("L", mask.size, 0)
+            for corner in ((0, 0), (side - 1, 0), (0, side - 1), (side - 1, side - 1)):
+                tmp = mask.copy()
+                ImageDraw.floodfill(tmp, corner, 128)
+                fill = Image.composite(Image.new("L", mask.size, 255), fill,
+                                       tmp.point(lambda x: 255 if x == 128 else 0))
+            k = max(3, (side // 28) | 1)  # «закрытие» маски: убираем тонкие светлые штрихи текстуры фона
+            fill = fill.filter(ImageFilter.MaxFilter(k)).filter(ImageFilter.MinFilter(k))
+            fill = fill.filter(ImageFilter.GaussianBlur(max(1, side // 128)))
+            ar, ag, ab = _hex_rgb(accent)
+            top = tuple(int(255 * 0.86 + c * 0.14) for c in (ar, ag, ab))
+            bottom = tuple(int(255 * 0.62 + c * 0.38) for c in (ar, ag, ab))
+            grad = Image.new("RGB", out.size)
+            gd = ImageDraw.Draw(grad)
+            for y in range(side):
+                k = y / max(1, side - 1)
+                gd.line([(0, y), (side, y)], fill=tuple(int(top[i] * (1 - k) + bottom[i] * k) for i in range(3)))
+            out = Image.composite(grad, out, fill)
+        out.save(dst, "PNG", optimize=True)
         return dst
     except Exception:
+        traceback.print_exc()
         return None
+
+
+# ---------------------------------------------------------------- системные уведомления
+class SystemNotifier:
+    """Настоящие уведомления ОС (шторка Android, «тосты» Windows, Центр уведомлений macOS, notify-send).
+    Работают, пока процесс приложения жив (в т.ч. свёрнутым). Все вызовы — в фоновом потоке."""
+
+    CHANNEL = "catchat_messages"
+
+    def __init__(self, platform_name):
+        self.platform = platform_name
+        self.ctx = None
+        self.lock = threading.Lock()
+        self.ids = {}
+        self.failed = False
+
+    def _id(self, key):
+        if key not in self.ids:
+            self.ids[key] = 1000 + len(self.ids)
+        return self.ids[key]
+
+    def show(self, key, title, body, icon_path=None):
+        if self.failed:
+            return
+        threading.Thread(target=self._show_safe, args=(key, title, body, icon_path), daemon=True).start()
+
+    def cancel(self, key):
+        if self.platform != "android" or key not in self.ids or self.ctx is None:
+            return
+        threading.Thread(target=self._cancel_safe, args=(key,), daemon=True).start()
+
+    def _show_safe(self, key, title, body, icon_path):
+        with self.lock:
+            try:
+                if self.platform == "android":
+                    self._android(key, title, body, icon_path)
+                elif sys.platform.startswith("win"):
+                    self._windows(title, body, icon_path)
+                elif sys.platform == "darwin":
+                    subprocess.Popen(["osascript", "-e", "on run argv", "-e",
+                                      "display notification (item 2 of argv) with title (item 1 of argv)",
+                                      "-e", "end run", title, body])
+                elif sys.platform.startswith("linux"):
+                    args = ["notify-send", "-a", "CatChat"] + (["-i", icon_path] if icon_path else []) + [title, body]
+                    subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except Exception:
+                traceback.print_exc()
+
+    # --- Android: только классы android.* через pyjnius (свои Java-классы не нужны)
+    def _android_context(self):
+        if self.ctx is not None:
+            return self.ctx
+        from jnius import autoclass
+        ctx = None
+        try:
+            ctx = autoclass("android.app.ActivityThread").currentApplication()
+        except Exception:
+            pass
+        if ctx is None:
+            host = os.getenv("MAIN_ACTIVITY_HOST_CLASS_NAME")
+            if host:
+                ctx = autoclass(host).mActivity
+        self.ctx = ctx
+        return ctx
+
+    def _android(self, key, title, body, icon_path):
+        try:
+            from jnius import autoclass, cast
+        except Exception:
+            self.failed = True  # pyjnius не собран в APK — молча выключаемся
+            print("[notify] pyjnius недоступен — системные уведомления выключены")
+            return
+        ctx = self._android_context()
+        if ctx is None:
+            return
+        String = autoclass("java.lang.String")
+        sdk = autoclass("android.os.Build$VERSION").SDK_INT
+        nm = cast("android.app.NotificationManager", ctx.getSystemService(String("notification")))
+        Builder = autoclass("android.app.Notification$Builder")
+        if sdk >= 26:
+            channel = autoclass("android.app.NotificationChannel")(String(self.CHANNEL), String("Сообщения"), 4)
+            channel.enableVibration(True)
+            channel.setShowBadge(True)
+            nm.createNotificationChannel(channel)
+            b = Builder(ctx, String(self.CHANNEL))
+        else:
+            b = Builder(ctx)
+            b.setPriority(1)
+            b.setDefaults(-1)
+        try:  # монохромный значок для строки состояния (цветная иконка приложения там была бы белым квадратом)
+            small = autoclass("android.R$drawable").sym_action_chat
+        except Exception:
+            small = ctx.getApplicationInfo().icon
+        b.setSmallIcon(small)
+        try:
+            b.setColor(0xFF8E6CEF - (1 << 32))  # фиолетовый акцент значка (ARGB как знаковый int)
+        except Exception:
+            pass
+        b.setContentTitle(String(title))
+        b.setContentText(String(body))
+        b.setStyle(autoclass("android.app.Notification$BigTextStyle")().bigText(String(body)))
+        b.setAutoCancel(True)
+        b.setShowWhen(True)
+        b.setWhen(int(time.time() * 1000))
+        b.setCategory(String("msg"))
+        if icon_path and os.path.exists(icon_path):
+            try:
+                bmp = autoclass("android.graphics.BitmapFactory").decodeFile(String(icon_path))
+                if bmp is not None:
+                    b.setLargeIcon(bmp)
+            except Exception:
+                pass
+        try:  # тап по уведомлению — открыть приложение (существующую задачу)
+            intent = ctx.getPackageManager().getLaunchIntentForPackage(ctx.getPackageName())
+            if intent is not None:
+                intent.addFlags(0x00200000 | 0x20000000)  # RESET_TASK_IF_NEEDED | SINGLE_TOP
+                pi = autoclass("android.app.PendingIntent").getActivity(ctx, 0, intent, 0x04000000 | 0x08000000)
+                b.setContentIntent(pi)
+        except Exception:
+            traceback.print_exc()
+        nm.notify(self._id(key), b.build())
+
+    def _cancel_safe(self, key):
+        with self.lock:
+            try:
+                from jnius import autoclass, cast
+                String = autoclass("java.lang.String")
+                nm = cast("android.app.NotificationManager", self.ctx.getSystemService(String("notification")))
+                nm.cancel(self.ids[key])
+            except Exception:
+                pass
+
+    # --- Windows: «тост» через WinRT из PowerShell (без сторонних пакетов)
+    WIN_APP_ID = r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe"
+    WIN_PS = (
+        "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]"
+        " > $null; [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime]"
+        " > $null; $x = New-Object Windows.Data.Xml.Dom.XmlDocument; $x.LoadXml($env:CC_TOAST);"
+        " $t = New-Object Windows.UI.Notifications.ToastNotification $x;"
+        " [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($env:CC_APPID).Show($t)")
+
+    def _windows(self, title, body, icon_path):
+        from xml.sax.saxutils import escape, quoteattr
+        img = (f'<image placement="appLogoOverride" hint-crop="circle" src={quoteattr("file:///" + icon_path.replace(os.sep, "/"))}/>'
+               if icon_path else "")
+        xml = (f'<toast><visual><binding template="ToastGeneric"><text>{escape(title)}</text>'
+               f'<text>{escape(body)}</text>{img}</binding></visual>'
+               f'<audio src="ms-winsoundevent:Notification.IM"/></toast>')
+        env = dict(os.environ, CC_TOAST=xml, CC_APPID=self.WIN_APP_ID)
+        subprocess.Popen(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                          "-WindowStyle", "Hidden", "-Command", self.WIN_PS], env=env,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+
+@lru_cache(maxsize=32)
+def path_b64(path):
+    with open(path, "rb") as f:
+        return base64.b64encode(f.read()).decode("ascii")
 
 
 def windows_icon_path():
@@ -1284,6 +1491,7 @@ AVATAR_GRADIENTS = [("#FF8A65", "#E64A19"), ("#BA68C8", "#7B1FA2"), ("#4FC3F7", 
 DEFAULT_PREFS = {
     "notify": True,           # всплывающие уведомления о новых сообщениях
     "notify_preview": True,   # показывать текст сообщения в уведомлении
+    "notify_in_app": False,   # системное уведомление и тогда, когда приложение открыто (но открыт другой чат)
     "title_badge": True,      # число непрочитанных в заголовке окна (ПК)
     "enter_sends": True,      # Enter — отправить, Shift+Enter — новая строка (иначе Ctrl+Enter)
     "send_typing": True,      # показывать собеседнику «печатает…»
@@ -1397,6 +1605,46 @@ def main(page: ft.Page):
         store.kv_set("device_id", device_id)
 
     ui: dict[str, Any] = {"net_dot": None, "net_label": None}
+
+    # ---- системные уведомления и «приложение на экране / свёрнуто»
+    notifier = None if page.web else SystemNotifier("android" if page.platform == ft.PagePlatform.ANDROID else "desktop")
+    app_state = {"fg": True}
+    pending_notes: dict[str, int] = {}
+    perm = {"ctrl": None, "asked": False}
+
+    def ask_notification_permission():
+        """Android 13+: спросить разрешение на уведомления (один раз за запуск)."""
+        if page.platform != ft.PagePlatform.ANDROID or fph is None or perm["asked"]:
+            return
+        perm["asked"] = True
+
+        def run():
+            try:
+                if perm["ctrl"] is None:
+                    perm["ctrl"] = fph.PermissionHandler()
+                    page.overlay.append(perm["ctrl"])
+                    safe_update()
+                st = perm["ctrl"].check_permission(fph.PermissionType.NOTIFICATION, wait_timeout=10)
+                if st != fph.PermissionStatus.GRANTED:
+                    perm["ctrl"].request_permission(fph.PermissionType.NOTIFICATION, wait_timeout=60)
+            except Exception:
+                traceback.print_exc()
+        threading.Thread(target=run, daemon=True).start()
+
+    def set_foreground(fg):
+        app_state["fg"] = fg
+        if fg and state.get("screen") == "chat" and state.get("active_peer"):
+            clear_notes(state["active_peer"])
+
+    def on_lifecycle(e):
+        st = getattr(e, "state", None)
+        if st in (ft.AppLifecycleState.RESUME, ft.AppLifecycleState.SHOW):
+            set_foreground(True)
+        elif st in (ft.AppLifecycleState.PAUSE, ft.AppLifecycleState.HIDE, ft.AppLifecycleState.INACTIVE,
+                    ft.AppLifecycleState.DETACH):
+            set_foreground(False)
+
+    page.on_app_lifecycle_state_change = on_lifecycle
     chat_view: dict[str, Any] = {"list": None, "peer": None, "ticks": {}, "status": None,
                                  "avatar_box": None, "name_lbl": None, "last_day": None}
     typing_until = {}
@@ -1447,7 +1695,30 @@ def main(page: ft.Page):
     # ------------------------------------------------------------ раскладка как в Telegram Desktop
     # На широком окне ПК список чатов — узкая колонка слева, открытый чат — справа.
     # На телефоне и в узком окне — как раньше: список и чат по очереди на весь экран.
-    layout: dict[str, Any] = {"left": None, "wide": None}
+    layout: dict[str, Any] = {"left": None, "wide": None, "right": None, "root": None}
+
+    # Все экраны живут внутри одного AnimatedSwitcher: при переходах старый экран плавно гаснет,
+    # новый проявляется — вместо «моргания» от page.clean() + page.add().
+    stage = ft.AnimatedSwitcher(content=ft.Container(expand=True), duration=200, reverse_duration=140,
+                                transition=ft.AnimatedSwitcherTransition.FADE,
+                                switch_in_curve=ft.AnimationCurve.EASE_OUT_CUBIC,
+                                switch_out_curve=ft.AnimationCurve.EASE_IN, expand=True)
+
+    def begin_screen():
+        page.floating_action_button = None
+
+    def show_screen(ctrl):
+        if len(page.controls) != 1 or page.controls[0] is not stage:
+            page.controls[:] = [stage]
+        if ctrl is not layout["root"]:
+            layout["root"] = None if not getattr(ctrl, "data", None) == "two_pane" else ctrl
+        stage.content = ctrl
+        page.update()
+
+    def pane_mounted():
+        """Двухпанельный экран уже на месте — можно менять только правую часть, без пересборки."""
+        return (is_wide() and layout["root"] is not None and stage.content is layout["root"]
+                and layout["right"] is not None and ui.get("chats_refresh") is not None)
     WIDE_MIN = 860
 
     def is_wide():
@@ -1462,9 +1733,23 @@ def main(page: ft.Page):
     def two_pane(left, right):
         left_box = ft.Container(content=left, width=left_width(), bgcolor=T["panel"])
         layout["left"] = left_box
-        return ft.Row([left_box, ft.Container(width=1, bgcolor=T["divider"]),
-                       ft.Container(content=right, expand=True)],
-                      spacing=0, expand=True, vertical_alignment=ft.CrossAxisAlignment.STRETCH)
+        layout["right"] = ft.AnimatedSwitcher(content=right, duration=180, reverse_duration=120, expand=True,
+                                              transition=ft.AnimatedSwitcherTransition.FADE,
+                                              switch_in_curve=ft.AnimationCurve.EASE_OUT_CUBIC,
+                                              switch_out_curve=ft.AnimationCurve.EASE_IN)
+        root = ft.Row([left_box, ft.Container(width=1, bgcolor=T["divider"]), layout["right"]],
+                      spacing=0, expand=True, vertical_alignment=ft.CrossAxisAlignment.STRETCH, data="two_pane")
+        layout["root"] = root
+        return root
+
+    def swap_right(ctrl):
+        """ПК/планшет: открыть другой чат — меняется только правая панель, список слева остаётся на месте."""
+        layout["right"].content = ctrl
+        try:
+            ui["chats_refresh"]()  # подсветка выбранного чата, счётчики
+        except Exception:
+            traceback.print_exc()
+        page.update()
 
     def on_resized(e):
         wide = is_wide()
@@ -1536,7 +1821,8 @@ def main(page: ft.Page):
     def open_dialog(dlg):
         dlg.on_dismiss = lambda e, d=dlg: forget_dialog(d)
         dlg.bgcolor = T["panel"]
-        dlg.shape = ft.RoundedRectangleBorder(radius=20)
+        if dlg.shape is None:
+            dlg.shape = ft.RoundedRectangleBorder(radius=20)
         dialogs.append(dlg)
         page.open(dlg)
 
@@ -1625,8 +1911,13 @@ def main(page: ft.Page):
         """Логотип из icon.png; если файла нет — запасной вариант с котиком."""
         radius = int(size * 0.24)
         side = 256 if size > 64 else 128
-        path = None if page.web else logo_file(side)
-        src = {"src": path} if path else ({"src_base64": logo_b64(side)} if logo_b64(side) else None)
+        path = themed_logo_file(side, T.get("accent") or "#8E6CEF", not T.get("dark", True))
+        if path and not page.web:
+            src = {"src": path}
+        elif path:
+            src = {"src_base64": path_b64(path)}
+        else:
+            src = {"src_base64": logo_b64(side)} if logo_b64(side) else None
         acc = T["accent"]
         sh = ft.BoxShadow(blur_radius=24, color=ft.Colors.with_opacity(0.45, acc), offset=ft.Offset(0, 8)) \
             if shadow else None
@@ -1712,7 +2003,8 @@ def main(page: ft.Page):
 
     def show_layer(body, bg_opacity=0.96):
         close_layer(update=False)
-        ctrl = ft.Container(content=body, left=0, top=0, right=0, bottom=0,
+        ctrl = ft.Container(content=body, left=0, top=0, right=0, bottom=0, opacity=0,
+                            animate_opacity=ft.Animation(180, ft.AnimationCurve.EASE_OUT),
                             bgcolor=ft.Colors.with_opacity(bg_opacity, "#000000"))
         fab = page.floating_action_button
         if fab is not None:
@@ -1721,6 +2013,15 @@ def main(page: ft.Page):
         layer["ctrl"] = ctrl
         page.overlay.append(ctrl)
         safe_update()
+
+        def fade_in():  # отдельным обновлением, чтобы Flutter успел нарисовать прозрачный кадр и проявил слой
+            with render_lock:
+                if layer["ctrl"] is ctrl:
+                    ctrl.opacity = 1
+                    safe_update()
+        tm = threading.Timer(0.04, fade_in)
+        tm.daemon = True
+        tm.start()
 
     def close_layer(update=True):
         ctrl = layer["ctrl"]
@@ -2152,12 +2453,37 @@ def main(page: ft.Page):
 
     _GID_RE = re.compile(r"[a-f0-9]{16,32}")
 
-    def notify_incoming(peer, sender, msg):
-        if not prefs.get("notify", True):
+    def system_notify(peer, title, body, sender=None, force=False):
+        """Системное уведомление (шторка / «тост»). Внутри приложения полосок снизу больше не показываем."""
+        if notifier is None or not prefs.get("notify", True):
             return
-        body = msg_preview(msg)[:40] if prefs.get("notify_preview", True) else "новое сообщение"
-        who = f"{display_name(peer)} · {display_name(sender)}" if is_group(peer) else display_name(sender)
-        show_notify(f"💬 {who}: {body}")
+        if app_state["fg"] and not force:
+            if state["screen"] == "chat" and state["active_peer"] == peer:
+                return  # чат и так открыт перед глазами
+            if not prefs.get("notify_in_app", False):
+                return
+        n = pending_notes[peer] = pending_notes.get(peer, 0) + 1
+        if n > 1:
+            title = f"{title} ({n})"
+        icon = None
+        c = store.get_contact(sender) if sender and not is_group(sender) else None
+        if c and c.get("avatar_path") and os.path.exists(abs_path(c["avatar_path"])):
+            icon = abs_path(c["avatar_path"])
+        else:
+            icon = themed_logo_file(128, T.get("accent") or "#8E6CEF", False)
+        notifier.show(peer, title, body, icon)
+
+    def clear_notes(peer):
+        if pending_notes.pop(peer, None) and notifier is not None:
+            notifier.cancel(peer)
+
+    def notify_incoming(peer, sender, msg):
+        body = msg_preview(msg)[:120] if prefs.get("notify_preview", True) else "Новое сообщение"
+        if is_group(peer):
+            title, body = display_name(peer), f"{display_name(sender)}: {body}"
+        else:
+            title = display_name(sender)
+        system_notify(peer, title, body, sender)
 
     def rebuild_bubble(msg_id):
         """Перерисовывает один пузырь (после правки/реакции), не трогая остальной чат."""
@@ -2324,8 +2650,8 @@ def main(page: ft.Page):
                 rebuild_bubble(ref)
                 if emoji in REACTIONS and target["sender"] == me() and not (
                         state["screen"] == "chat" and state["active_peer"] == peer):
-                    if prefs.get("notify", True):
-                        show_notify(f"{emoji} {display_name(sender)}: {msg_preview(target)[:30]}")
+                    system_notify(peer, display_name(sender),
+                                  f"{emoji} к сообщению «{msg_preview(target)[:40]}»", sender)
             return
 
         # --- обычное сообщение
@@ -3173,9 +3499,17 @@ def main(page: ft.Page):
         if mine and can_send:
             items.append(item(ft.Icons.DELETE_FOREVER_OUTLINED, "Удалить у всех", lambda: delete_for_all(m),
                               T["danger"]))
+        body = [emoji_row if can_send else ft.Container(), ft.Divider(height=1, color=T["divider"]), *items]
+        if is_mobile:  # телефон: меню выезжает снизу (как в Telegram), его можно смахнуть вниз
+            open_dialog(ft.BottomSheet(
+                content=ft.Container(content=ft.Column(body, tight=True, spacing=0, scroll=ft.ScrollMode.AUTO),
+                                     padding=ft.padding.only(left=8, right=8, bottom=12)),
+                show_drag_handle=True, enable_drag=True, use_safe_area=True, is_scroll_controlled=True,
+                shape=ft.RoundedRectangleBorder(radius=ft.border_radius.only(top_left=22, top_right=22)),
+                animation_style=ft.AnimationStyle(duration=260, reverse_duration=180)))
+            return
         open_dialog(ft.AlertDialog(
-            content=ft.Column([emoji_row if can_send else ft.Container(), ft.Divider(height=1), *items],
-                              tight=True, spacing=0, width=320, scroll=ft.ScrollMode.AUTO),
+            content=ft.Column(body, tight=True, spacing=0, width=320, scroll=ft.ScrollMode.AUTO),
             content_padding=ft.padding.symmetric(horizontal=8, vertical=12)))
 
     def open_forward(m):
@@ -3331,7 +3665,7 @@ def main(page: ft.Page):
         close_layer(update=False)
         state["screen"] = "chat"
         state["active_peer"] = peer_nick
-        page.clean()
+        begin_screen()
         page.floating_action_button = None
         fs = int(appearance.get("font_size") or 15)
 
@@ -3356,7 +3690,8 @@ def main(page: ft.Page):
         if not msgs:
             chat_list.controls.append(ft.Container(
                 content=ft.Column([
-                    ft.Text("👋", size=44),
+                    app_logo(64),
+                    ft.Container(height=4),
                     ft.Text("Сообщений пока нет", size=15, color="white", weight=ft.FontWeight.BOLD),
                     ft.Text("Напиши первым — всё шифруется на устройствах", size=12, color="white70",
                             text_align=ft.TextAlign.CENTER),
@@ -3632,12 +3967,15 @@ def main(page: ft.Page):
                 bgcolor="#B71C1C", padding=ft.padding.symmetric(horizontal=12, vertical=8)))
         parts += [wallpaper_wrap(chat_list), composer]
         chat_col = ft.Column(parts, spacing=0, expand=True)
+        clear_notes(peer_nick)
         layout["wide"] = is_wide()
-        if layout["wide"]:
-            page.add(two_pane(build_chats_pane(), chat_col))
+        if layout["wide"] and pane_mounted():
+            swap_right(chat_col)
+        elif layout["wide"]:
+            show_screen(two_pane(build_chats_pane(), chat_col))
         else:
             layout["left"] = None
-            page.add(chat_col)
+            show_screen(chat_col)
         refresh_chat_status()
         page.run_thread(mark_chat_read, peer_nick)
 
@@ -4108,7 +4446,7 @@ def main(page: ft.Page):
         state["profile_nick"] = nick
         state["active_peer"] = None
         chat_view["list"] = None
-        page.clean()
+        begin_screen()
         page.floating_action_button = None
         is_self = (nick == me())
         online = state["peer_online"].get(nick)
@@ -4246,7 +4584,7 @@ def main(page: ft.Page):
                          padding=ft.padding.symmetric(horizontal=16, vertical=4)),
             ft.Container(height=20),
         ], spacing=0, scroll=ft.ScrollMode.AUTO, expand=True, horizontal_alignment=ft.CrossAxisAlignment.STRETCH)
-        page.add(ft.Container(content=body, expand=True, bgcolor=T["bg"]))
+        show_screen(ft.Container(content=body, expand=True, bgcolor=T["bg"]))
 
     # ------------------------------------------------------------ реестр / профиль
 
@@ -4283,6 +4621,7 @@ def main(page: ft.Page):
     def enter_app():
         start_mqtt()
         render_chats_list()
+        ask_notification_permission()
         page.run_thread(refresh_contacts)
 
     def logout_and_wipe():
@@ -4318,7 +4657,7 @@ def main(page: ft.Page):
         state["active_peer"] = None
         chat_view["list"] = None
         ui["net_dot"] = ui["net_label"] = None
-        page.clean()
+        begin_screen()
         page.floating_action_button = None
 
         accept_btn = primary_button("Принять и продолжить", width=300)
@@ -4340,8 +4679,9 @@ def main(page: ft.Page):
         cb.on_change = on_cb
         accept_btn.on_click = do_accept
 
-        page.add(ft.Container(
+        show_screen(ft.Container(
             content=ft.Column([
+                app_logo(72),
                 ft.Text("Пользовательское соглашение", size=22, weight=ft.FontWeight.BOLD, color=T["text"]),
                 ft.Text("Условия изменились или ещё не приняты", size=12, color=T["muted"]),
                 ft.Container(content=ft.Column([ft.Text(TERMS_TEXT, size=13, selectable=True, color=T["text"])],
@@ -4434,7 +4774,7 @@ def main(page: ft.Page):
         state["active_peer"] = None
         chat_view["list"] = None
         ui["net_dot"] = ui["net_label"] = None
-        page.clean()
+        begin_screen()
         page.floating_action_button = None
 
         builders = {None: settings_main, "profile": settings_profile, "notifications": settings_notifications,
@@ -4444,7 +4784,7 @@ def main(page: ft.Page):
         controls = builders[sub]()
         body = ft.Column(controls, spacing=18, horizontal_alignment=ft.CrossAxisAlignment.STRETCH)
         back = render_chats_list if sub is None else (lambda: render_settings_screen())
-        page.add(ft.Column([
+        show_screen(ft.Column([
             screen_header(SETTINGS_TITLES[sub], back),
             ft.Container(content=ft.Column([centered(body), ft.Container(height=16)], scroll=ft.ScrollMode.AUTO,
                                            expand=True),
@@ -4479,7 +4819,9 @@ def main(page: ft.Page):
 
         profile_card = ft.Container(
             content=ft.Row([
-                make_avatar_widget(u["username"], u.get("avatar_path"), radius=34),
+                ft.Container(content=make_avatar_widget(u["username"], u.get("avatar_path"), radius=34),
+                             on_click=lambda e: open_profile(u["username"]), border_radius=36,
+                             tooltip="Мой профиль"),
                 ft.Column([
                     ft.Text(u.get("name") or u["username"], size=20, weight=ft.FontWeight.BOLD, color=T["text"],
                             max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
@@ -4621,6 +4963,14 @@ def main(page: ft.Page):
         ]
 
     # ---------------- уведомления
+    def test_notification(e=None):
+        if notifier is None:
+            show_notify("В браузере системные уведомления недоступны", error=True)
+            return
+        ask_notification_permission()
+        notifier.show("__test__", "CatChat", "Так выглядит уведомление о новом сообщении 🐾",
+                      themed_logo_file(128, T.get("accent") or "#8E6CEF", False))
+
     def settings_notifications():
         def toggle(key):
             def h(val):
@@ -4630,20 +4980,24 @@ def main(page: ft.Page):
 
         rows = [
             switch_row(ft.Icons.NOTIFICATIONS_ACTIVE_OUTLINED, "Уведомления о сообщениях",
-                       "Всплывающее уведомление, когда чат не открыт", prefs.get("notify", True), toggle("notify"),
+                       "Системные уведомления, когда CatChat свёрнут", prefs.get("notify", True), toggle("notify"),
                        "#E05A9C"),
         ]
         if prefs.get("notify", True):
             rows.append(switch_row(ft.Icons.SHORT_TEXT, "Показывать текст", "Иначе — только «новое сообщение»",
                                    prefs.get("notify_preview", True), toggle("notify_preview"), "#F08A24"))
+            rows.append(switch_row(ft.Icons.APP_SHORTCUT_OUTLINED, "Когда приложение открыто",
+                                   "Уведомлять о сообщениях из других чатов", prefs.get("notify_in_app", False),
+                                   toggle("notify_in_app"), "#8E6CEF"))
         rows.append(switch_row(ft.Icons.TAB_OUTLINED, "Счётчик в заголовке окна", "(3) CatChat — сколько непрочитанных",
                                prefs.get("title_badge", True), toggle("title_badge"), "#3E8EDE"))
         return [
             section("Сообщения", rows),
-            section("", [nav_row(ft.Icons.PLAY_CIRCLE_OUTLINE, "Проверить уведомление", None,
-                                 lambda e: show_notify("💬 CatChat: так выглядит уведомление"), "#2FB67C")]),
-            note("Системные push-уведомления, когда приложение закрыто, пока не поддерживаются: сообщения "
-                 "доставятся при следующем входе."),
+            section("", [nav_row(ft.Icons.PLAY_CIRCLE_OUTLINE, "Проверить уведомление", None, test_notification,
+                                 "#2FB67C")]),
+            note("Уведомления приходят, пока CatChat запущен — открыт или свёрнут. Если приложение полностью "
+                 "закрыто (смахнуто из недавних или выгружено системой), сообщения дождутся следующего входа. "
+                 "На Android разреши CatChat уведомления и отключи для него экономию батареи."),
         ]
 
     # ---------------- конфиденциальность
@@ -5189,7 +5543,7 @@ def main(page: ft.Page):
         state["active_peer"] = None
         chat_view["list"] = None
         ui["net_dot"] = ui["net_label"] = None
-        page.clean()
+        begin_screen()
         page.floating_action_button = None
 
         def set_and_rerender(**kw):
@@ -5364,7 +5718,7 @@ def main(page: ft.Page):
             ft.Container(height=10),
         ], spacing=18, horizontal_alignment=ft.CrossAxisAlignment.STRETCH)
 
-        page.add(ft.Column([
+        show_screen(ft.Column([
             screen_header("Оформление", render_settings_screen),
             ft.Container(content=ft.Column([centered(body)], scroll=ft.ScrollMode.AUTO, expand=True),
                          expand=True, bgcolor=T["bg"], padding=ft.padding.symmetric(horizontal=12, vertical=14)),
@@ -5513,7 +5867,7 @@ def main(page: ft.Page):
             return
         state["screen"] = "group"
         state["profile_nick"] = peer
-        page.clean()
+        begin_screen()
         page.floating_action_button = None
         owner = g["owner"] == me()
         member = me() in g["members"]
@@ -5569,7 +5923,7 @@ def main(page: ft.Page):
             section("Действия", actions),
             section(f"Участники ({len(members)})", [member_row(n) for n in members]),
         ], spacing=14)
-        page.add(ft.Column([
+        show_screen(ft.Column([
             screen_header("О группе", profile_go_back),
             ft.Container(content=ft.Column([centered(body)], scroll=ft.ScrollMode.AUTO, expand=True),
                          expand=True, bgcolor=T["bg"], padding=ft.padding.symmetric(horizontal=12, vertical=14)),
@@ -5646,26 +6000,26 @@ def main(page: ft.Page):
         chat_view["status"] = None
         chat_view["set_mode"] = None
         stop_voice()
-        page.clean()
-        pane = build_chats_pane()
+        begin_screen()
         layout["wide"] = is_wide()
-        if layout["wide"]:
-            page.floating_action_button = None
-            page.add(two_pane(pane, chat_placeholder()))
+        if layout["wide"] and pane_mounted():
+            swap_right(chat_placeholder())
+        elif layout["wide"]:
+            show_screen(two_pane(build_chats_pane(), chat_placeholder()))
         else:
             layout["left"] = None
-            page.floating_action_button = ft.FloatingActionButton(
-                icon=ft.Icons.EDIT_OUTLINED, bgcolor=T["accent"], foreground_color="white", tooltip="Новый чат",
-                on_click=open_search_dialog, shape=ft.RoundedRectangleBorder(radius=18))
-            page.add(pane)
+            show_screen(build_chats_pane())
         update_net_indicator()
         update_title()
 
     def chat_placeholder():
         return wallpaper_wrap(ft.Container(
-            content=ft.Container(content=ft.Text("Выбери, кому хочешь написать", size=13, color="white"),
-                                 bgcolor=ft.Colors.with_opacity(0.35, "black"), border_radius=14,
-                                 padding=ft.padding.symmetric(horizontal=14, vertical=6)),
+            content=ft.Column([
+                ft.Container(content=app_logo(96, shadow=True), opacity=0.92),
+                ft.Container(content=ft.Text("Выбери, кому хочешь написать", size=13, color="white"),
+                             bgcolor=ft.Colors.with_opacity(0.35, "black"), border_radius=14,
+                             padding=ft.padding.symmetric(horizontal=14, vertical=6)),
+            ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=14, tight=True),
             alignment=ft.alignment.center, expand=True))
 
     def build_chats_pane():
@@ -5674,9 +6028,11 @@ def main(page: ft.Page):
         compact = not is_mobile  # ПК: плотные строки как в Telegram Desktop; телефон: чуть крупнее под палец
         # размеры строки списка: (радиус аватарки, имя, превью, отступ по вертикали, расстояние между строками)
         av_r, name_fs, prev_fs, pad_v, row_gap = (24, 15, 13, 6, 1) if compact else (25, 16, 14, 7, 0)
-        active = state["active_peer"] if state["screen"] == "chat" else None
-        net_dot = ft.Container(width=8, height=8, border_radius=4, bgcolor=T["danger"])
-        net_label = ft.Text("", size=12, color=T["muted"])
+        net = str(state["net"])  # сразу рисуем реальное состояние, а не «красную точку» до первого события сети
+        net_dot = ft.Container(width=8, height=8, border_radius=4, animate=ft.Animation(300, ft.AnimationCurve.EASE_OUT),
+                               bgcolor={"online": T["online"], "connecting": "#FFA726"}.get(net, T["danger"]))
+        net_label = ft.Text({"online": "в сети", "connecting": "подключение…"}.get(net, "нет соединения"),
+                            size=12, color=T["muted"])
         ui["net_dot"], ui["net_label"] = net_dot, net_label
 
         contacts = {}
@@ -5717,12 +6073,9 @@ def main(page: ft.Page):
 
         me_nick = me()
         header = top_bar([
-            ft.Container(content=make_avatar_widget(me_nick, avatar_of(me_nick), radius=19),
-                         on_click=lambda e: open_profile(me_nick), border_radius=20, tooltip="Мой профиль",
-                         padding=ft.padding.only(left=6)),
             ft.Container(width=6),
-            app_logo(30),
-            ft.Container(width=2),
+            app_logo(32),
+            ft.Container(width=4),
             ft.Column([ft.Text("CatChat", size=20, weight=ft.FontWeight.BOLD, color=T["text"]),
                        ft.Row([net_dot, net_label], spacing=6, vertical_alignment=ft.CrossAxisAlignment.CENTER)],
                       spacing=0, expand=True),
@@ -5826,7 +6179,7 @@ def main(page: ft.Page):
             if peer in state["key_alerts"]:
                 preview_row.append(ft.Icon(ft.Icons.WARNING_AMBER_ROUNDED, color=T["danger"], size=16))
             on_wall = appearance.get("wall_in_list") and appearance.get("wallpaper") != "none"
-            selected = peer == active
+            selected = state["screen"] == "chat" and peer == state["active_peer"]
             item = ft.Container(
                 content=ft.Row([
                     ft.Container(content=make_avatar_widget(peer, avatar_of(peer), radius=av_r,
@@ -5844,6 +6197,7 @@ def main(page: ft.Page):
                 padding=ft.padding.symmetric(horizontal=8, vertical=pad_v),
                 border_radius=12, data="sel" if selected else None,
                 bgcolor=sel_bg if selected else (ft.Colors.with_opacity(0.82, T["card"]) if on_wall else None),
+                ink=is_mobile, animate=ft.Animation(150, ft.AnimationCurve.EASE_OUT),
                 on_click=lambda e, p=peer: render_chat_room(p),
                 on_long_press=lambda e, p=peer: ask_delete_chat(p),
                 on_hover=hover)
@@ -5890,11 +6244,11 @@ def main(page: ft.Page):
 
         col = ft.Column([header, search_box, stories_bar, wallpaper_wrap(chats_col, for_list=True)],
                         spacing=0, expand=True)
-        if not wide:
-            return col
-        new_btn = ft.Container(content=ft.Icon(ft.Icons.EDIT_OUTLINED, color="white", size=22), width=52, height=52,
-                               border_radius=18, bgcolor=T["accent"], alignment=ft.alignment.center, ink=True,
-                               tooltip="Новый чат", on_click=open_search_dialog, right=16, bottom=16,
+        fab = 52 if wide else 58
+        new_btn = ft.Container(content=ft.Icon(ft.Icons.EDIT_OUTLINED, color="white", size=22 if wide else 24),
+                               width=fab, height=fab, border_radius=18, bgcolor=T["accent"],
+                               alignment=ft.alignment.center, ink=True, tooltip="Новый чат",
+                               on_click=open_search_dialog, right=16, bottom=16 if wide else 22,
                                shadow=ft.BoxShadow(blur_radius=10, color=ft.Colors.with_opacity(0.35, "black"),
                                                    offset=ft.Offset(0, 3)))
         return ft.Stack([col, new_btn], expand=True)
@@ -5907,7 +6261,7 @@ def main(page: ft.Page):
         state["active_peer"] = None
         chat_view["list"] = None
         ui["net_dot"] = ui["net_label"] = None
-        page.clean()
+        begin_screen()
         page.floating_action_button = None
         is_reg = (state["auth_mode"] == "register")
 
@@ -6062,7 +6416,7 @@ def main(page: ft.Page):
             bgcolor=T["card"], border_radius=24, padding=20, width=380,
             shadow=ft.BoxShadow(blur_radius=30, color=ft.Colors.with_opacity(0.25, "black"), offset=ft.Offset(0, 10)))
 
-        page.add(ft.Container(
+        show_screen(ft.Container(
             content=ft.Column([
                 ft.Container(height=TOP_PAD),
                 logo,
@@ -6110,6 +6464,10 @@ def main(page: ft.Page):
 
     if is_desktop:
         def on_window_event(e):
+            if e.type in (ft.WindowEventType.FOCUS, ft.WindowEventType.RESTORE):
+                set_foreground(True)
+            elif e.type in (ft.WindowEventType.BLUR, ft.WindowEventType.MINIMIZE):
+                set_foreground(False)
             if e.type == ft.WindowEventType.CLOSE:
                 try:
                     stop_mqtt()  # собеседники сразу видят «не в сети», а не через ~45 с по LWT
