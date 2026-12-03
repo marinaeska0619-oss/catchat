@@ -57,7 +57,7 @@ try:
     import flet_audio as fta
 except Exception:
     fta = None
-APP_VERSION = "0.7.0"
+APP_VERSION = "0.7.1"
 
 #EMQX Cloud
 MQTT_HOST = os.getenv("CATCHAT_MQTT_HOST", "eebdf7ae.ala.asia-southeast1.emqxsl.com")
@@ -1406,12 +1406,48 @@ def main(page: ft.Page):
             with render_lock:
                 if state["screen"] == "chats":
                     render_chats_list()
+                elif state["screen"] == "chat" and is_wide() and layout["left"] is not None:
+                    try:  # ПК, широкое окно: обновляем только левую колонку, чат справа не трогаем
+                        layout["left"].content = build_chats_pane()
+                        safe_update()
+                    except Exception:
+                        traceback.print_exc()
         t = list_timer["t"]
         if t is not None:
             t.cancel()
         list_timer["t"] = threading.Timer(0.35, run)
         list_timer["t"].daemon = True
         list_timer["t"].start()
+
+    # ------------------------------------------------------------ раскладка как в Telegram Desktop
+    # На широком окне ПК список чатов — узкая колонка слева, открытый чат — справа.
+    # На телефоне и в узком окне — как раньше: список и чат по очереди на весь экран.
+    layout: dict[str, Any] = {"left": None, "wide": None}
+    WIDE_MIN = 860
+
+    def is_wide():
+        return not is_mobile and (page.width or 0) >= WIDE_MIN
+
+    def left_width():
+        return int(min(440, max(320, (page.width or 1000) * 0.3)))
+
+    def two_pane(left, right):
+        left_box = ft.Container(content=left, width=left_width(), bgcolor=T["panel"])
+        layout["left"] = left_box
+        return ft.Row([left_box, ft.Container(width=1, bgcolor=T["divider"]),
+                       ft.Container(content=right, expand=True)],
+                      spacing=0, expand=True, vertical_alignment=ft.CrossAxisAlignment.STRETCH)
+
+    def on_resized(e):
+        wide = is_wide()
+        if layout["wide"] is None or wide == layout["wide"]:
+            return
+        if state["screen"] == "chats":
+            render_chats_list()
+        elif state["screen"] == "chat" and state["active_peer"]:
+            render_chat_room(state["active_peer"])
+
+    page.on_resized = on_resized
 
     # ------------------------------------------------------------ общие помощники
 
@@ -1431,13 +1467,14 @@ def main(page: ft.Page):
 
     def drop_from_overlay(ctrl, delay=0.8):
         def go():
-            ov = offstage_controls()
-            if ov is not None and ctrl in ov:
-                try:
-                    ov.remove(ctrl)
-                    safe_update()
-                except Exception:
-                    pass
+            with render_lock:  # снимаем контрол с оверлея только между перерисовками
+                ov = offstage_controls()
+                if ov is not None and ctrl in ov:
+                    try:
+                        ov.remove(ctrl)
+                        safe_update()
+                    except Exception:
+                        pass
         tm = threading.Timer(delay, go)
         tm.daemon = True
         tm.start()
@@ -1452,11 +1489,12 @@ def main(page: ft.Page):
             snacks.append(sb)
             while len(snacks) > 3:
                 drop_from_overlay(snacks.pop(0), delay=0)
-            try:
-                page.open(sb)
-            except AssertionError:  # гонка обновлений из двух потоков — повторяем один раз
-                time.sleep(0.05)
-                page.open(sb)
+            with render_lock:  # не даём снэкбару пересечься с перерисовкой из другого потока
+                try:
+                    page.open(sb)
+                except AssertionError:
+                    time.sleep(0.05)
+                    page.open(sb)
         except Exception:
             traceback.print_exc()
 
@@ -1730,7 +1768,7 @@ def main(page: ft.Page):
     # ------------------------------------------------------------ индикатор сети и статусы
 
     def update_net_indicator():
-        if ui["net_dot"] is None or state["screen"] != "chats":
+        if ui["net_dot"] is None or not (state["screen"] == "chats" or (state["screen"] == "chat" and is_wide())):
             return
         net = str(state["net"])
         ui["net_dot"].bgcolor = {"online": T["online"], "connecting": "#FFA726"}.get(net, T["danger"])
@@ -2706,6 +2744,8 @@ def main(page: ft.Page):
     def bubble_side_pad():
         """Сколько места оставить с противоположной стороны — пузырь не шире ~75% окна и не шире 560 px."""
         w = page.width or 420
+        if is_wide() and state["screen"] == "chat":
+            w -= left_width() + 1  # чат занимает только правую часть окна
         return int(max(48, w - 600, w * 0.22))
 
     def date_chip(ts):
@@ -3106,6 +3146,8 @@ def main(page: ft.Page):
                 chat_view["last_day"] = d
             lst.controls.append(build_bubble(msg))
             safe_update()
+        if is_wide():
+            refresh_chats_list()  # превью последнего сообщения в левой колонке
 
     def mark_chat_read(peer):
         rows = store.unread_incoming(peer, me())
@@ -3169,7 +3211,6 @@ def main(page: ft.Page):
 
     # ------------------------------------------------------------ чат: экран
 
-    @locked
     def take_reply_meta():
         """{"reply": …} для отправляемого сообщения, если включён режим ответа."""
         if chat_view.get("mode") != "reply" or not chat_view.get("mode_msg"):
@@ -3197,6 +3238,7 @@ def main(page: ft.Page):
             recorder["ctrl"] = ctrl
         return recorder["ctrl"]
 
+    @locked
     def render_chat_room(peer_nick):
         close_layer(update=False)
         state["screen"] = "chat"
@@ -3353,7 +3395,8 @@ def main(page: ft.Page):
             ])
 
         header = top_bar([
-            icon_btn(ft.Icons.ARROW_BACK, lambda e: render_chats_list(), "Назад (Esc)", color=T["text"]),
+            icon_btn(ft.Icons.CLOSE_ROUNDED if is_wide() else ft.Icons.ARROW_BACK, lambda e: render_chats_list(),
+                     "Закрыть чат (Esc)" if is_wide() else "Назад (Esc)", color=T["text"]),
             ft.Container(
                 content=ft.Row([avatar_box, ft.Column([name_lbl, status_lbl], spacing=0, expand=True,
                                                       alignment=ft.MainAxisAlignment.CENTER)], spacing=10),
@@ -3496,7 +3539,13 @@ def main(page: ft.Page):
                                         color="white", expand=True)], spacing=8),
                 bgcolor="#B71C1C", padding=ft.padding.symmetric(horizontal=12, vertical=8)))
         parts += [wallpaper_wrap(chat_list), composer]
-        page.add(ft.Column(parts, spacing=0, expand=True))
+        chat_col = ft.Column(parts, spacing=0, expand=True)
+        layout["wide"] = is_wide()
+        if layout["wide"]:
+            page.add(two_pane(build_chats_pane(), chat_col))
+        else:
+            layout["left"] = None
+            page.add(chat_col)
         refresh_chat_status()
         page.run_thread(mark_chat_read, peer_nick)
 
@@ -5506,7 +5555,32 @@ def main(page: ft.Page):
         chat_view["set_mode"] = None
         stop_voice()
         page.clean()
+        pane = build_chats_pane()
+        layout["wide"] = is_wide()
+        if layout["wide"]:
+            page.floating_action_button = None
+            page.add(two_pane(pane, chat_placeholder()))
+        else:
+            layout["left"] = None
+            page.floating_action_button = ft.FloatingActionButton(
+                icon=ft.Icons.EDIT_OUTLINED, bgcolor=T["accent"], foreground_color="white", tooltip="Новый чат",
+                on_click=open_search_dialog, shape=ft.RoundedRectangleBorder(radius=18))
+            page.add(pane)
+        update_net_indicator()
+        update_title()
 
+    def chat_placeholder():
+        return wallpaper_wrap(ft.Container(
+            content=ft.Container(content=ft.Text("Выбери, кому хочешь написать", size=13, color="white"),
+                                 bgcolor=ft.Colors.with_opacity(0.35, "black"), border_radius=14,
+                                 padding=ft.padding.symmetric(horizontal=14, vertical=6)),
+            alignment=ft.alignment.center, expand=True))
+
+    def build_chats_pane():
+        """Колонка со списком чатов (шапка, поиск, истории, чаты). На ПК — левая часть окна."""
+        wide = is_wide()
+        compact = not is_mobile
+        active = state["active_peer"] if state["screen"] == "chat" else None
         net_dot = ft.Container(width=8, height=8, border_radius=4, bgcolor=T["danger"])
         net_label = ft.Text("", size=12, color=T["muted"])
         ui["net_dot"], ui["net_label"] = net_dot, net_label
@@ -5592,7 +5666,8 @@ def main(page: ft.Page):
                                    padding=ft.padding.only(left=14, right=14, top=4, bottom=10))
 
         # ---- чаты
-        chats_col = ft.ListView(expand=True, spacing=4, padding=ft.padding.symmetric(horizontal=8, vertical=8))
+        chats_col = ft.ListView(expand=True, spacing=1 if compact else 4,
+                                padding=ft.padding.symmetric(horizontal=6 if compact else 8, vertical=6))
         unread = store.unread_counts(me_nick)
         items = []
         for row in store.all("SELECT peer, created FROM chats"):
@@ -5600,7 +5675,11 @@ def main(page: ft.Page):
             items.append((last["ts"] if last else row["created"], row["peer"], last))
         items.sort(key=lambda x: x[0], reverse=True)
 
+        sel_bg = ft.Colors.with_opacity(0.22, T["accent"])
+
         def hover(e):
+            if e.control.data == "sel":
+                return
             e.control.bgcolor = T["hover"] if e.data == "true" else (
                 ft.Colors.with_opacity(0.82, T["card"]) if appearance.get("wall_in_list") and
                 appearance.get("wallpaper") != "none" else None)
@@ -5625,7 +5704,7 @@ def main(page: ft.Page):
                 preview, pcolor = "печатает…", T["link"]
             else:
                 pcolor = T["muted"]
-            preview_row.append(ft.Text(preview, size=14, color=pcolor, max_lines=1,
+            preview_row.append(ft.Text(preview, size=13 if compact else 14, color=pcolor, max_lines=1,
                                        overflow=ft.TextOverflow.ELLIPSIS, expand=True))
             if n:
                 preview_row.append(ft.Container(content=ft.Text(str(n) if n < 100 else "99+", size=11, color="white",
@@ -5635,22 +5714,25 @@ def main(page: ft.Page):
             if peer in state["key_alerts"]:
                 preview_row.append(ft.Icon(ft.Icons.WARNING_AMBER_ROUNDED, color=T["danger"], size=16))
             on_wall = appearance.get("wall_in_list") and appearance.get("wallpaper") != "none"
+            selected = peer == active
             item = ft.Container(
                 content=ft.Row([
-                    ft.Container(content=make_avatar_widget(peer, avatar_of(peer), radius=26,
+                    ft.Container(content=make_avatar_widget(peer, avatar_of(peer), radius=24 if compact else 26,
                                                             online=None if is_group(peer) else
                                                             state["peer_online"].get(peer, False)),
                                  on_click=lambda e, p=peer: open_profile(p), border_radius=28,
                                  tooltip="Профиль"),
                     ft.Column([
-                        ft.Row([ft.Text(display_name(peer), weight=ft.FontWeight.BOLD, size=16, expand=True,
-                                        max_lines=1, overflow=ft.TextOverflow.ELLIPSIS, color=T["text"]),
+                        ft.Row([ft.Text(display_name(peer), weight=ft.FontWeight.BOLD, size=15 if compact else 16,
+                                        expand=True, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS, color=T["text"]),
                                 *meta_row], spacing=6),
                         ft.Row(preview_row, spacing=4),
-                    ], expand=True, spacing=3),
-                ], spacing=12),
-                padding=ft.padding.symmetric(horizontal=10, vertical=10), border_radius=16,
-                bgcolor=ft.Colors.with_opacity(0.82, T["card"]) if on_wall else None,
+                    ], expand=True, spacing=2 if compact else 3),
+                ], spacing=10 if compact else 12),
+                padding=ft.padding.symmetric(horizontal=8, vertical=6) if compact else
+                ft.padding.symmetric(horizontal=10, vertical=10),
+                border_radius=12 if compact else 16, data="sel" if selected else None,
+                bgcolor=sel_bg if selected else (ft.Colors.with_opacity(0.82, T["card"]) if on_wall else None),
                 on_click=lambda e, p=peer: render_chat_room(p),
                 on_long_press=lambda e, p=peer: ask_delete_chat(p),
                 on_hover=hover)
@@ -5686,13 +5768,16 @@ def main(page: ft.Page):
         search_field.on_change = on_filter
         fill_list()
 
-        page.floating_action_button = ft.FloatingActionButton(
-            icon=ft.Icons.EDIT_OUTLINED, bgcolor=T["accent"], foreground_color="white", tooltip="Новый чат",
-            on_click=open_search_dialog, shape=ft.RoundedRectangleBorder(radius=18))
-        page.add(ft.Column([header, search_box, stories_bar, wallpaper_wrap(chats_col, for_list=True)],
-                           spacing=0, expand=True))
-        update_net_indicator()
-        update_title()
+        col = ft.Column([header, search_box, stories_bar, wallpaper_wrap(chats_col, for_list=True)],
+                        spacing=0, expand=True)
+        if not wide:
+            return col
+        new_btn = ft.Container(content=ft.Icon(ft.Icons.EDIT_OUTLINED, color="white", size=22), width=52, height=52,
+                               border_radius=18, bgcolor=T["accent"], alignment=ft.alignment.center, ink=True,
+                               tooltip="Новый чат", on_click=open_search_dialog, right=16, bottom=16,
+                               shadow=ft.BoxShadow(blur_radius=10, color=ft.Colors.with_opacity(0.35, "black"),
+                                                   offset=ft.Offset(0, 3)))
+        return ft.Stack([col, new_btn], expand=True)
 
     # ------------------------------------------------------------ вход / регистрация
 
