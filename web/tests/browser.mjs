@@ -87,10 +87,38 @@ try {
     await expect(image).toHaveAttribute("src", "/icon.png");
     await expect(image).toHaveJSProperty("naturalWidth", 1024);
   }
+  async function checkDownloads(page) {
+    const section = page.getByRole("region", { name: "Скачать CatChat" });
+    await expect(section).toBeVisible();
+    for (const [platform, filename] of [
+      ["Android", "CatChat_0.9.1.apk"],
+      ["Windows", "CatChat_0.9.1_Setup.exe"],
+    ]) {
+      const link = section.getByRole("link", {
+        name: `Скачать для ${platform}`,
+        exact: true,
+      });
+      await expect(link).toBeVisible();
+      await expect(link).toHaveAttribute(
+        "href",
+        `https://github.com/marinaeska0619-oss/catchat/releases/download/catchat-downloads-v1/${filename}`,
+      );
+      await expect(link).toHaveAttribute("target", "_blank");
+      await expect(link).toHaveAttribute("rel", "noopener noreferrer");
+      const box = await link.boundingBox();
+      expect(box.x).toBeGreaterThanOrEqual(0);
+      expect(box.x + box.width).toBeLessThanOrEqual(page.viewportSize().width);
+    }
+    await expect(section.locator('a[href$=".idsig"]')).toHaveCount(0);
+  }
+  await expect(pa).toHaveTitle("CatChat — мессенджер");
+  await expect(pa.locator("h1")).not.toContainText("издалека");
+  await checkDownloads(pa);
   fs.mkdirSync(path.join(root, "web/.data"), { recursive: true });
   await pa.screenshot({ path: path.join(root, "web/.data/auth-desktop.png") });
   await pb.goto("/");
   await expect(pb.locator("#auth-form")).toBeVisible();
+  await checkDownloads(pb);
   await pb.screenshot({ path: path.join(root, "web/.data/auth-mobile.png") });
   async function register(page, nick, name) {
     await page.locator("[data-mode=register]").click();
@@ -242,6 +270,7 @@ try {
   }).toPass({ timeout: 15000 });
   await pb.locator("[data-close]").click();
   await pa.locator("#nav-settings").click();
+  await checkDownloads(pa);
   await pa.locator("#profile-form [name=bio]").fill("Люблю котов");
   await pa.locator("#profile-form .primary").click();
   await expect(pa.locator("#modal")).not.toBeVisible();
