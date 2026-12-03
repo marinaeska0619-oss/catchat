@@ -20,6 +20,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import zipfile
 from datetime import datetime
 from functools import lru_cache
 from typing import Any
@@ -31,6 +32,7 @@ from cryptography.exceptions import InvalidSignature, InvalidTag
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519, x25519
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 if not hasattr(ft, "app"):
@@ -47,7 +49,15 @@ try:
     import flet_video as ftv
 except Exception:
     ftv = None
-APP_VERSION = "0.6.0"
+try:  # голосовые: запись и воспроизведение (пакеты flet-audio-recorder / flet-audio)
+    import flet_audio_recorder as ftar
+except Exception:
+    ftar = None
+try:
+    import flet_audio as fta
+except Exception:
+    fta = None
+APP_VERSION = "0.7.0"
 
 #EMQX Cloud
 MQTT_HOST = os.getenv("CATCHAT_MQTT_HOST", "eebdf7ae.ala.asia-southeast1.emqxsl.com")
@@ -73,7 +83,14 @@ STORY_COLORS = ["#2B5278", "#6A1B9A", "#00695C", "#AD1457", "#EF6C00"]
 ST_PENDING, ST_SENT, ST_DELIVERED, ST_READ = 0, 1, 2, 3
 
 
-MSG_TYPES = ("text", "image", "file", "gif", "video")
+MSG_TYPES = ("text", "image", "file", "gif", "video", "voice")
+CONTROL_TYPES = ("edit", "del", "react", "group")  # служебные пакеты: правка/удаление/реакция/группа
+REACTIONS = ["👍", "❤️", "😂", "😮", "😢", "🔥", "🙏", "👎"]
+OUTBOX_RETRY = 60            # через сколько секунд повторять неподтверждённую отправку
+OUTBOX_MAX_AGE = 7 * 86400   # сколько дней пытаться доставить
+VOICE_MAX_SEC = 120
+GROUP_MAX = 30
+GROUP_NAME_MAX = 48
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".bmp")
 VIDEO_EXTS = (".mp4", ".mov", ".m4v", ".webm", ".mkv", ".3gp", ".avi")
 
@@ -321,7 +338,18 @@ def msg_preview(m):
         return "🎬 Видео"
     if t == "file":
         return f"📎 {m.get('filename') or 'Файл'}"
+    if t == "voice":
+        meta = m.get("meta") if isinstance(m.get("meta"), dict) else {}
+        return f"🎤 Голосовое {fmt_duration(meta.get('dur', 0))}"
     return m.get("text") or ""
+
+
+def fmt_duration(sec):
+    try:
+        sec = max(0, int(round(float(sec))))
+    except Exception:
+        sec = 0
+    return f"{sec // 60}:{sec % 60:02d}"
 
 def compress_image_bytes(file_path, max_size=320, quality=75):
     try:
@@ -402,17 +430,65 @@ def pbkdf2(password, salt, iterations=PBKDF2_ITERATIONS, dklen=32):
     return hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations, dklen)
 
 
+# v0.7: пароль → ключ через scrypt (память-ёмкий, подбирать на видеокартах в сотни раз дороже PBKDF2).
+# Хэш пароля и зашифрованные ключи лежат в открытом реестре (нужны для входа с другого устройства),
+# поэтому стойкость KDF здесь — главная защита от подбора пароля офлайн.
+SCRYPT_N, SCRYPT_R, SCRYPT_P = 2 ** 15, 8, 1
+MIN_PASSWORD = 8
+
+
+def _kdf_params():
+    return {"kdf": "scrypt", "n": SCRYPT_N, "r": SCRYPT_R, "p": SCRYPT_P}
+
+
+def derive_key(password, rec, salt=None):
+    """32-байтовый ключ из пароля по параметрам записи (scrypt или старый PBKDF2)."""
+    salt = salt if salt is not None else b64d(rec["salt"])
+    if rec.get("kdf") == "scrypt":
+        n, r, p = int(rec["n"]), int(rec["r"]), int(rec["p"])
+        if not (2 ** 10 <= n <= 2 ** 17 and 1 <= r <= 16 and 1 <= p <= 4):  # защита от «бомбы» в чужом профиле
+            raise ValueError("bad scrypt params")
+        return Scrypt(salt=salt, length=32, n=n, r=r, p=p).derive(password.encode("utf-8"))
+    it = int(rec["iter"])
+    if not (10_000 <= it <= 5_000_000):
+        raise ValueError("bad pbkdf2 params")
+    return pbkdf2(password, salt, it)
+
+
+def needs_kdf_upgrade(rec):
+    return isinstance(rec, dict) and rec.get("kdf") != "scrypt"
+
+
 def make_password_record(password):
     salt = os.urandom(16)
-    return {"salt": b64e(salt), "iter": PBKDF2_ITERATIONS, "hash": b64e(pbkdf2(password, salt))}
+    rec = _kdf_params()
+    rec.update({"salt": b64e(salt)})
+    rec["hash"] = b64e(derive_key(password, rec, salt))
+    return rec
 
 
 def verify_password(password, rec):
     try:
-        calc = pbkdf2(password, b64d(rec["salt"]), int(rec["iter"]))
+        calc = derive_key(password, rec)
         return hmac.compare_digest(calc, b64d(rec["hash"]))
     except Exception:
         return False
+
+
+def password_strength(pw):
+    """(0..4, подпись, цвет) — подсказка при регистрации и смене пароля."""
+    pw = pw or ""
+    if len(pw) < MIN_PASSWORD:
+        return 0, f"слишком короткий (минимум {MIN_PASSWORD})", "#E53935"
+    kinds = sum(bool(re.search(rx, pw)) for rx in (r"[a-zа-яё]", r"[A-ZА-ЯЁ]", r"\d", r"[^\w\s]"))
+    common = pw.lower() in ("12345678", "123456789", "password", "qwertyui", "11111111", "iloveyou", "qwerty123",
+                            "1234567890", "password1", "йцукенгш")
+    score = 1 + (len(pw) >= 10) + (kinds >= 2) + (len(pw) >= 14 or (kinds >= 3 and len(pw) >= 12))
+    if common or len(set(pw)) <= 3:
+        score = 1
+    score = min(score, 4)
+    return score, ["", "слабый", "средний", "хороший", "отличный"][score], \
+        ["#E53935", "#E53935", "#FB8C00", "#7CB342", "#2E7D32"][score]
 
 
 def generate_identity():
@@ -437,14 +513,16 @@ def identity_from_private(enc_priv_raw: bytes, sign_priv_raw: bytes):
 def wrap_identity(identity, password, username):
     """Приватные ключи, зашифрованные паролем: нужны, чтобы войти с другого устройства."""
     salt, nonce = os.urandom(16), os.urandom(12)
-    key = pbkdf2(password, salt)
+    blob = _kdf_params()
+    key = derive_key(password, blob, salt)
     plain = b64d(identity["enc_priv"]) + b64d(identity["sign_priv"])
     ct = AESGCM(key).encrypt(nonce, plain, username.encode("utf-8"))
-    return {"salt": b64e(salt), "iter": PBKDF2_ITERATIONS, "nonce": b64e(nonce), "ct": b64e(ct)}
+    blob.update({"salt": b64e(salt), "nonce": b64e(nonce), "ct": b64e(ct)})
+    return blob
 
 
 def unwrap_identity(blob, password, username):
-    key = pbkdf2(password, b64d(blob["salt"]), int(blob["iter"]))
+    key = derive_key(password, blob)
     plain = AESGCM(key).decrypt(b64d(blob["nonce"]), b64d(blob["ct"]), username.encode("utf-8"))
     return identity_from_private(plain[:32], plain[32:64])
 
@@ -578,6 +656,14 @@ CREATE TABLE IF NOT EXISTS stories (
     kind TEXT DEFAULT 'text', media_path TEXT
 );
 CREATE TABLE IF NOT EXISTS gifs (path TEXT PRIMARY KEY, ts REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS outbox (
+    id TEXT NOT NULL, to_nick TEXT NOT NULL, mtype TEXT NOT NULL, frame TEXT, ts REAL NOT NULL,
+    last REAL NOT NULL DEFAULT 0, tries INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (id, to_nick)
+);
+CREATE TABLE IF NOT EXISTS groups (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, owner TEXT NOT NULL, members TEXT NOT NULL, created REAL NOT NULL,
+    rev INTEGER NOT NULL DEFAULT 0
+);
 """
 
 
@@ -596,6 +682,10 @@ class Store:
             ccols = {r["name"] for r in self.db.execute("PRAGMA table_info(contacts)").fetchall()}
             if "bio" not in ccols:  # «О себе» из профиля собеседника (v0.6)
                 self.db.execute("ALTER TABLE contacts ADD COLUMN bio TEXT")
+            mcols = {r["name"] for r in self.db.execute("PRAGMA table_info(messages)").fetchall()}
+            for col, ddl in (("meta", "TEXT"), ("edited", "INTEGER NOT NULL DEFAULT 0"), ("reactions", "TEXT")):
+                if col not in mcols:  # v0.7: ответы/пересылка/группы, правки, реакции
+                    self.db.execute(f"ALTER TABLE messages ADD COLUMN {col} {ddl}")
             self.db.commit()
 
     def run(self, sql, args=()):
@@ -653,10 +743,80 @@ class Store:
 
     # --- messages
     def add_message(self, m):
+        row = dict(m)
+        meta = row.get("meta")
+        row["meta"] = json.dumps(meta, ensure_ascii=False) if isinstance(meta, dict) and meta else None
         cur = self.run(
-            "INSERT OR IGNORE INTO messages(id, peer, sender, type, text, file_path, filename, ts, status, is_read) "
-            "VALUES (:id, :peer, :sender, :type, :text, :file_path, :filename, :ts, :status, :is_read)", m)
+            "INSERT OR IGNORE INTO messages(id, peer, sender, type, text, file_path, filename, ts, status, is_read, "
+            "meta) VALUES (:id, :peer, :sender, :type, :text, :file_path, :filename, :ts, :status, :is_read, :meta)",
+            row)
         return cur.rowcount > 0
+
+    @staticmethod
+    def _decode(m):
+        if m is None:
+            return None
+        for col in ("meta", "reactions"):
+            try:
+                m[col] = json.loads(m[col]) if m.get(col) else {}
+            except Exception:
+                m[col] = {}
+        return m
+
+    def get_message(self, msg_id):
+        return self._decode(self.one("SELECT * FROM messages WHERE id=?", (msg_id,)))
+
+    def edit_message(self, msg_id, text):
+        self.run("UPDATE messages SET text=?, edited=1 WHERE id=?", (text, msg_id))
+
+    def set_reactions(self, msg_id, reactions):
+        self.run("UPDATE messages SET reactions=? WHERE id=?",
+                 (json.dumps(reactions, ensure_ascii=False) if reactions else None, msg_id))
+
+    # --- очередь неподтверждённых отправок (повтор, пока получатель не пришлёт «доставлено»)
+    def outbox_add(self, msg_id, to_nick, mtype, frame_b64, ts):
+        self.run("INSERT OR IGNORE INTO outbox(id, to_nick, mtype, frame, ts) VALUES (?, ?, ?, ?, ?)",
+                 (msg_id, to_nick, mtype, frame_b64, ts))
+
+    def outbox_done(self, msg_id, to_nick):
+        return self.run("DELETE FROM outbox WHERE id=? AND to_nick=?", (msg_id, to_nick)).rowcount > 0
+
+    def outbox_drop(self, msg_id):
+        self.run("DELETE FROM outbox WHERE id=?", (msg_id,))
+
+    def outbox_touch(self, msg_id, to_nick):
+        self.run("UPDATE outbox SET last=?, tries=tries+1 WHERE id=? AND to_nick=?", (time.time(), msg_id, to_nick))
+
+    def outbox_rows(self, to_nick=None, older_than=None):
+        sql, args = "SELECT * FROM outbox WHERE 1=1", []
+        if to_nick:
+            sql += " AND to_nick=?"
+            args.append(to_nick)
+        if older_than is not None:
+            sql += " AND last<?"
+            args.append(older_than)
+        return self.all(sql + " ORDER BY ts", args)
+
+    def outbox_pending(self, msg_id):
+        return self.all("SELECT to_nick FROM outbox WHERE id=?", (msg_id,))
+
+    # --- группы (peer в таблицах chats/messages = "#<id>")
+    def get_group(self, gid):
+        g = self.one("SELECT * FROM groups WHERE id=?", (gid,))
+        if g:
+            try:
+                g["members"] = [x for x in json.loads(g["members"]) if isinstance(x, str)]
+            except Exception:
+                g["members"] = []
+        return g
+
+    def save_group(self, g):
+        self.run("INSERT OR REPLACE INTO groups(id, name, owner, members, created, rev) VALUES (?, ?, ?, ?, ?, ?)",
+                 (g["id"], g["name"], g["owner"], json.dumps(sorted(set(g["members"]))), g.get("created") or time.time(),
+                  int(g.get("rev") or 0)))
+
+    def delete_group(self, gid):
+        self.run("DELETE FROM groups WHERE id=?", (gid,))
 
     def has_message(self, msg_id):
         return self.one("SELECT 1 AS x FROM messages WHERE id=?", (msg_id,)) is not None
@@ -665,11 +825,12 @@ class Store:
         self.run("DELETE FROM messages WHERE id=?", (msg_id,))
 
     def messages(self, peer, limit=300):
-        return self.all("SELECT * FROM (SELECT * FROM messages WHERE peer=? ORDER BY ts DESC LIMIT ?) ORDER BY ts",
-                        (peer, limit))
+        return [self._decode(m) for m in
+                self.all("SELECT * FROM (SELECT * FROM messages WHERE peer=? ORDER BY ts DESC LIMIT ?) ORDER BY ts",
+                         (peer, limit))]
 
     def last_message(self, peer):
-        return self.one("SELECT * FROM messages WHERE peer=? ORDER BY ts DESC LIMIT 1", (peer,))
+        return self._decode(self.one("SELECT * FROM messages WHERE peer=? ORDER BY ts DESC LIMIT 1", (peer,)))
 
     def raise_status(self, msg_id, status, sender=None):
         sql, args = "UPDATE messages SET status=? WHERE id=? AND status<?", [status, msg_id, status]
@@ -683,7 +844,7 @@ class Store:
         return {r["peer"]: r["n"] for r in rows}
 
     def unread_incoming(self, peer, me):
-        return self.all("SELECT id FROM messages WHERE peer=? AND is_read=0 AND sender<>?", (peer, me))
+        return self.all("SELECT id, sender FROM messages WHERE peer=? AND is_read=0 AND sender<>?", (peer, me))
 
     def mark_read(self, ids):
         for i in ids:
@@ -700,7 +861,10 @@ class Store:
     def delete_chat(self, peer):
         self.run("DELETE FROM messages WHERE peer=?", (peer,))
         self.run("DELETE FROM chats WHERE peer=?", (peer,))
-        self.run("DELETE FROM contacts WHERE nick=?", (peer,))
+        if peer.startswith("#"):
+            self.delete_group(peer[1:])
+        else:
+            self.run("DELETE FROM contacts WHERE nick=?", (peer,))
 
     # --- stories
     def save_story(self, s):
@@ -732,11 +896,93 @@ class Store:
         return self.all("SELECT * FROM stories WHERE ts>? ORDER BY ts DESC", (time.time() - STORY_LIFETIME,))
 
     def wipe(self):
-        for t in ("kv", "chats", "contacts", "messages", "stories", "gifs"):
+        for t in ("kv", "chats", "contacts", "messages", "stories", "gifs", "outbox", "groups"):
             self.run(f"DELETE FROM {t}")
 
 
 store = Store(DB_PATH)
+
+
+# =====================================================================
+#  РЕЗЕРВНАЯ КОПИЯ: zip (data.json + файлы), зашифрованный паролем (scrypt + AES-GCM)
+# =====================================================================
+BACKUP_MAGIC = b"CCBAK1\n"
+_SAFE_FILE_RE = re.compile(r"[A-Za-z0-9._\-]{1,160}")
+
+
+def make_backup(password, owner):
+    """bytes зашифрованной копии переписки владельца `owner` (сообщения, чаты, контакты, группы, вложения)."""
+    data = {"v": 1, "owner": owner, "app": APP_VERSION, "ts": int(time.time()),
+            "messages": store.all("SELECT * FROM messages"), "chats": store.all("SELECT * FROM chats"),
+            "contacts": store.all("SELECT * FROM contacts"), "groups": store.all("SELECT * FROM groups"),
+            "gifs": store.all("SELECT * FROM gifs")}
+    rels = {m["file_path"] for m in data["messages"] if m.get("file_path")}
+    rels |= {c["avatar_path"] for c in data["contacts"] if c.get("avatar_path")}
+    rels |= {g["path"] for g in data["gifs"]}
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("data.json", json.dumps(data, ensure_ascii=False))
+        for rel in sorted(rels):
+            name = os.path.basename(rel or "")
+            path = abs_path(rel)
+            if _SAFE_FILE_RE.fullmatch(name) and os.path.isfile(path):
+                z.write(path, f"cache/{name}")
+    salt, nonce = os.urandom(16), os.urandom(12)
+    rec = _kdf_params()
+    key = derive_key(password, rec, salt)
+    header = json.dumps({**rec, "salt": b64e(salt), "nonce": b64e(nonce)}).encode("utf-8")
+    ct = AESGCM(key).encrypt(nonce, buf.getvalue(), BACKUP_MAGIC + header)
+    return BACKUP_MAGIC + struct.pack(">I", len(header)) + header + ct
+
+
+def read_backup(blob, password):
+    """(data, {имя: bytes}). ValueError — не копия CatChat; InvalidTag — неверный пароль."""
+    if not blob.startswith(BACKUP_MAGIC):
+        raise ValueError("not a CatChat backup")
+    off = len(BACKUP_MAGIC)
+    (n,) = struct.unpack(">I", blob[off:off + 4])
+    header_raw = blob[off + 4:off + 4 + n]
+    header = json.loads(header_raw.decode("utf-8"))
+    key = derive_key(password, header)
+    plain = AESGCM(key).decrypt(b64d(header["nonce"]), blob[off + 4 + n:], BACKUP_MAGIC + header_raw)
+    files = {}
+    with zipfile.ZipFile(io.BytesIO(plain)) as z:
+        data = json.loads(z.read("data.json").decode("utf-8"))
+        for info in z.infolist():
+            name = info.filename
+            if name.startswith("cache/") and _SAFE_FILE_RE.fullmatch(name[6:]) and info.file_size < 50_000_000:
+                files[name[6:]] = z.read(info)
+    return data, files
+
+
+def restore_backup(data, files):
+    """Сливает копию с текущей базой (ничего не перезаписывает). Возвращает число добавленных сообщений."""
+    for name, raw in files.items():
+        if not os.path.exists(abs_path(f"{CACHE_REL}/{name}")):
+            cache_write(name, raw)
+    cols = ("id", "peer", "sender", "type", "text", "file_path", "filename", "ts", "status", "is_read", "meta",
+            "edited", "reactions")
+    added = 0
+    for m in data.get("messages") or []:
+        if not isinstance(m, dict) or not valid_msg_id(m.get("id")):
+            continue
+        row = [m.get(c) for c in cols]
+        cur = store.run(f"INSERT OR IGNORE INTO messages({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
+                        [x if x is not None else (0 if c in ("status", "is_read", "edited") else None)
+                         for c, x in zip(cols, row)])
+        added += cur.rowcount
+    for c in data.get("chats") or []:
+        store.run("INSERT OR IGNORE INTO chats(peer, created) VALUES (?, ?)", (c["peer"], c.get("created") or time.time()))
+    for c in data.get("contacts") or []:
+        if valid_nick(c.get("nick")) and not store.get_contact(c["nick"]) and c.get("enc_pub") and c.get("sign_pub"):
+            store.save_contact(c["nick"], c.get("name"), c["enc_pub"], c["sign_pub"], c.get("avatar_path"), c.get("bio"))
+    for g in data.get("groups") or []:
+        if not store.get_group(g.get("id", "")):
+            store.run("INSERT OR IGNORE INTO groups(id, name, owner, members, created, rev) VALUES (?, ?, ?, ?, ?, ?)",
+                      (g["id"], g["name"], g["owner"], g["members"], g.get("created") or time.time(), g.get("rev") or 0))
+    for g in data.get("gifs") or []:
+        store.run("INSERT OR IGNORE INTO gifs(path, ts) VALUES (?, ?)", (g["path"], g.get("ts") or time.time()))
+    return added
 
 
 # =====================================================================
@@ -1174,7 +1420,11 @@ def main(page: ft.Page):
             snacks.append(sb)
             while len(snacks) > 3:
                 drop_from_overlay(snacks.pop(0), delay=0)
-            page.open(sb)
+            try:
+                page.open(sb)
+            except AssertionError:  # гонка обновлений из двух потоков — повторяем один раз
+                time.sleep(0.05)
+                page.open(sb)
         except Exception:
             traceback.print_exc()
 
@@ -1200,6 +1450,9 @@ def main(page: ft.Page):
         return state["user"]["username"]
 
     def display_name(nick):
+        if isinstance(nick, str) and nick.startswith("#"):
+            g = store.get_group(nick[1:])
+            return g["name"] if g else "Группа"
         u = state["user"]
         if u and nick == u["username"]:
             return u.get("name") or nick
@@ -1207,6 +1460,8 @@ def main(page: ft.Page):
         return (c.get("name") if c else None) or nick
 
     def avatar_path_of(nick):
+        if isinstance(nick, str) and nick.startswith("#"):
+            return None
         u = state["user"]
         if u and nick == u["username"]:
             return u.get("avatar_path")
@@ -1252,6 +1507,10 @@ def main(page: ft.Page):
         if img:
             core = ft.Container(content=img, width=d, height=d, border_radius=radius,
                                 clip_behavior=ft.ClipBehavior.ANTI_ALIAS)
+        elif nick.startswith("#"):
+            core = ft.Container(content=ft.Icon(ft.Icons.GROUPS_ROUNDED, size=int(radius * 1.1), color="white"),
+                                width=d, height=d, border_radius=radius, alignment=ft.alignment.center,
+                                gradient=avatar_gradient(nick))
         else:
             core = ft.Container(content=ft.Text(initials(nick), size=max(11, int(radius * 0.8)),
                                                 weight=ft.FontWeight.BOLD, color="white"),
@@ -1292,6 +1551,29 @@ def main(page: ft.Page):
         kw.setdefault("cursor_color", T["accent"])
         kw.setdefault("color", T["text"])
         return ft.TextField(**kw)
+
+    def strength_meter(field):
+        """Полоска надёжности пароля под полем ввода (обновляется при наборе)."""
+        bar = ft.ProgressBar(value=0, height=4, border_radius=2, color=T["danger"], bgcolor=T["input"])
+        lbl = ft.Text("", size=11, color=T["muted"])
+        box = ft.Column([bar, lbl], spacing=2, visible=False)
+
+        def upd(e=None):
+            pw = field.value or ""
+            score, label, color = password_strength(pw)
+            box.visible = bool(pw)
+            bar.value, bar.color = max(0.08, score / 4), color
+            lbl.value, lbl.color = f"Надёжность: {label}", color
+            safe_update()
+
+        prev = field.on_change
+
+        def on_change(e):
+            upd()
+            if prev:
+                prev(e)
+        field.on_change = on_change
+        return box
 
     def confirm(title, text, on_yes, yes_text="Да", danger=True):
         def yes(e):
@@ -1412,6 +1694,18 @@ def main(page: ft.Page):
         peer = chat_view["peer"]
         if lbl is None or state["screen"] != "chat" or not peer:
             return
+        if peer.startswith("#"):
+            g = store.get_group(peer[1:])
+            n = len(g["members"]) if g else 0
+            if not g or me() not in g["members"]:
+                lbl.value, lbl.color = "ты не участник группы", T["danger"]
+            else:
+                online = sum(1 for x in g["members"] if x != me() and state["peer_online"].get(x))
+                lbl.value = f"{n} участник{'а' if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14 else 'ов' if n % 10 != 1 or n % 100 == 11 else ''}"
+                lbl.value += f", {online} в сети" if online else ""
+                lbl.color = T["muted"]
+            safe_update()
+            return
         if typing_until.get(peer, 0) > time.time():
             lbl.value, lbl.color = "печатает…", T["link"]
         elif state["peer_online"].get(peer):
@@ -1467,8 +1761,8 @@ def main(page: ft.Page):
         publish_raw(t_inbox(peer), json.dumps(build_ack(state["identity"], me(), peer, ref_id, status)).encode())
 
     def send_typing(peer):
-        if not prefs.get("send_typing", True):
-            return  # приватность: Настройки → Конфиденциальность
+        if not prefs.get("send_typing", True) or not valid_nick(peer):
+            return  # приватность: Настройки → Конфиденциальность; в группах «печатает» не шлём
         now = time.time()
         if now - typing_sent.get(peer, 0.0) < TYPING_THROTTLE:
             return
@@ -1486,7 +1780,7 @@ def main(page: ft.Page):
 
     def subscribe_peer(nick):
         client = state["client"]
-        if client and state["net"] == "online":
+        if client and state["net"] == "online" and valid_nick(nick):
             try:
                 client.subscribe([(t_status(nick), 1), (t_story(nick), 0), (t_registry(nick), 1)])
             except Exception:
@@ -1517,12 +1811,15 @@ def main(page: ft.Page):
                 update_net_indicator()
                 return
             state["net"] = "online"
-            topics = [(t_inbox(my_nick), 1), (t_typing(my_nick), 0), (t_story(my_nick), 0)]
+            topics = [(t_inbox(my_nick), 1), (t_typing(my_nick), 0), (t_story(my_nick), 0),
+                      (t_registry(my_nick), 1)]  # свой профиль — чтобы заметить подмену/удаление и восстановить
             for peer in set(store.chat_peers()) | {c["nick"] for c in store.contacts()}:
-                topics += [(t_status(peer), 1), (t_story(peer), 0), (t_registry(peer), 1)]
+                if valid_nick(peer):
+                    topics += [(t_status(peer), 1), (t_story(peer), 0), (t_registry(peer), 1)]
             client.subscribe(topics)
             publish_status(True)
             update_net_indicator()
+            threading.Thread(target=flush_outbox, kwargs={"force": True}, daemon=True).start()
 
         def on_disconnect(client, userdata, disconnect_flags=None, reason_code=None, properties=None):
             if state["client"] is client:
@@ -1617,6 +1914,8 @@ def main(page: ft.Page):
             return
         changed = state["peer_online"].get(nick) != online
         state["peer_online"][nick] = online
+        if online and changed:
+            flush_outbox(nick, force=True)  # собеседник появился — сразу дошлём неподтверждённое
         refresh_chat_status()
         if changed:
             refresh_chats_list()  # зелёная точка на аватарке в списке
@@ -1648,9 +1947,13 @@ def main(page: ft.Page):
             if chat_view.get("name_lbl") is not None:
                 chat_view["name_lbl"].value = display_name(nick)
             safe_update()
+            refresh_chat_status()
 
     def handle_profile(nick, payload):
-        if not payload or not valid_nick(nick) or nick == me() or not store.get_contact(nick):
+        if nick == me():
+            heal_own_profile(payload)
+            return
+        if not payload or not valid_nick(nick) or not store.get_contact(nick):
             return
         try:
             prof = json.loads(payload.decode("utf-8"))
@@ -1661,6 +1964,25 @@ def main(page: ft.Page):
         if pin_contact(prof) == "changed":
             show_notify(f"⚠ У {display_name(nick)} изменился ключ шифрования! Сверь отпечатки.", error=True)
         update_peer_ui(nick)
+
+    def heal_own_profile(payload):
+        """Пароль брокера общий, поэтому кто угодно может стереть или подменить запись в реестре.
+        Мы подписаны на свой профиль: если там пусто или чужой ключ — сразу публикуем свой заново."""
+        if state.get("deleting") or not state["user"] or not state["identity"]:
+            return
+        ok = False
+        if payload:
+            try:
+                prof = json.loads(payload.decode("utf-8"))
+                ok = (isinstance(prof, dict) and prof.get("sign_pub") == state["identity"]["sign_pub"]
+                      and verify_profile(prof))
+            except Exception:
+                ok = False
+        if ok or time.time() - state.get("heal_ts", 0) < 20:
+            return
+        state["heal_ts"] = time.time()
+        if publish_profile():
+            show_notify("🛡 Твой профиль в реестре был стёрт или подменён — восстановлен", error=True)
 
     def handle_story(author, payload):
         if not valid_nick(author):
@@ -1711,6 +2033,85 @@ def main(page: ft.Page):
             store.save_story(story)
         refresh_chats_list()
 
+    _GID_RE = re.compile(r"[a-f0-9]{16,32}")
+
+    def notify_incoming(peer, sender, msg):
+        if not prefs.get("notify", True):
+            return
+        body = msg_preview(msg)[:40] if prefs.get("notify_preview", True) else "новое сообщение"
+        who = f"{display_name(peer)} · {display_name(sender)}" if is_group(peer) else display_name(sender)
+        show_notify(f"💬 {who}: {body}")
+
+    def rebuild_bubble(msg_id):
+        """Перерисовывает один пузырь (после правки/реакции), не трогая остальной чат."""
+        with render_lock:
+            wrap = chat_view.get("bubbles", {}).get(msg_id)
+            if wrap is None or chat_view["list"] is None:
+                return
+            m = store.get_message(msg_id)
+            if m is None:
+                chat_view["bubbles"].pop(msg_id, None)
+                if wrap in chat_view["list"].controls:
+                    chat_view["list"].controls.remove(wrap)
+            else:
+                wrap.content = build_bubble(m).content
+                chat_view["bubbles"][msg_id] = wrap  # build_bubble записал туда новый (отдельный) контейнер
+            safe_update()
+
+    def remove_message_local(msg_id):
+        m = store.get_message(msg_id)
+        if not m:
+            return
+        if m.get("file_path") and m["file_path"] not in store.gifs():
+            cache_remove(m["file_path"])
+        store.delete_message(msg_id)
+        store.outbox_drop(msg_id)
+        rebuild_bubble(msg_id)
+        refresh_chats_list()
+
+    def apply_group_sync(sender, gid, meta, g):
+        members = [x for x in (meta.get("members") or []) if isinstance(x, str) and valid_nick(x)][:GROUP_MAX]
+        name = str(meta.get("name") or "Группа").strip()[:GROUP_NAME_MAX] or "Группа"
+        rev = int(meta.get("rev") or 0)
+        if g is None:
+            if sender != meta.get("owner") or sender not in members or me() not in members:
+                return
+        elif sender != g["owner"] or rev <= int(g.get("rev") or 0):
+            return
+        peer = "#" + gid
+        new_chat = store.ensure_chat(peer)
+        old_members = set(g["members"]) if g else set()
+        store.save_group({"id": gid, "name": name, "owner": sender, "members": members,
+                          "created": g["created"] if g else time.time(), "rev": rev})
+        for nick in members:  # заранее подтягиваем ключи участников, чтобы им можно было писать
+            if nick != me() and not store.get_contact(nick):
+                get_peer_keys(nick)
+        if g is None:
+            add_service(peer, f"{display_name(sender)} создаёт группу «{name}»")
+            notify_incoming(peer, sender, {"type": "text", "text": "тебя добавили в группу"})
+        else:
+            if name != g["name"]:
+                add_service(peer, f"{display_name(sender)}: новое название «{name}»")
+            for nick in sorted(set(members) - old_members):
+                add_service(peer, f"{display_name(sender)} добавляет {display_name(nick)}")
+            for nick in sorted(old_members - set(members)):
+                add_service(peer, "Тебя удалили из группы" if nick == me()
+                            else f"{display_name(sender)} удаляет {display_name(nick)}")
+        if new_chat or state["screen"] == "chats":
+            refresh_chats_list()
+        if state["screen"] == "chat" and state["active_peer"] == peer:
+            update_peer_ui(peer)
+
+    def apply_group_leave(sender, gid, g):
+        if not g or sender not in g["members"]:
+            return
+        g["members"] = [x for x in g["members"] if x != sender]
+        if g["owner"] == sender and g["members"]:
+            g["owner"] = sorted(g["members"])[0]  # одинаково у всех: следующий владелец — первый по алфавиту
+        store.save_group(g)
+        add_service("#" + gid, f"{display_name(sender)} покидает группу")
+        refresh_chats_list()
+
     def handle_inbox(payload, tries=0):
         env = json.loads(payload.decode("utf-8"))
         if env.get("v") != 3 or env.get("to") != me():
@@ -1733,18 +2134,19 @@ def main(page: ft.Page):
         if mtype == "ack":
             if not verify_ack(env, contact["sign_pub"]):
                 return
+            store.outbox_done(env["ref"], sender)
             new_status = ST_READ if env["status"] == "read" else ST_DELIVERED
             if store.raise_status(env["ref"], new_status, me()):
                 update_tick(env["ref"], new_status)
             return
 
-        if mtype not in MSG_TYPES:
+        if mtype not in MSG_TYPES and mtype not in CONTROL_TYPES:
             return
         msg_id = env.get("id")
         if not valid_msg_id(msg_id):
             return
-        if store.has_message(msg_id):
-            send_ack(sender, msg_id, "delivered")
+        if mtype in MSG_TYPES and store.has_message(msg_id):
+            send_ack(sender, msg_id, "delivered")  # повтор из outbox отправителя — просто подтверждаем
             return
         try:
             plain = open_message_envelope(state["identity"], env, contact["sign_pub"])
@@ -1752,7 +2154,64 @@ def main(page: ft.Page):
         except (InvalidSignature, InvalidTag, KeyError, ValueError, struct.error):
             print(f"[catchat] отброшено сообщение от @{sender}: неверная подпись или шифртекст")
             return
+        if not isinstance(meta, dict):
+            return
 
+        # --- группа?
+        peer = sender
+        gid = meta.get("group")
+        if gid is not None:
+            if not isinstance(gid, str) or not _GID_RE.fullmatch(gid):
+                return
+            g = store.get_group(gid)
+            if mtype == "group":
+                if meta.get("action") == "leave":
+                    apply_group_leave(sender, gid, g)
+                else:
+                    apply_group_sync(sender, gid, meta, g)
+                send_ack(sender, msg_id, "delivered")
+                return
+            if g is None or sender not in g["members"] or me() not in g["members"]:
+                send_ack(sender, msg_id, "delivered")  # чужая/старая группа — подтверждаем, чтобы не слали снова
+                return
+            peer = "#" + gid
+        elif mtype == "group":
+            return
+
+        # --- служебные пакеты
+        if mtype in ("edit", "del", "react"):
+            send_ack(sender, msg_id, "delivered")
+            ref = meta.get("ref")
+            target = store.get_message(ref) if valid_msg_id(ref) else None
+            if not target or target["peer"] != peer:
+                return
+            if mtype == "edit":
+                if target["sender"] != sender or target["type"] != "text":
+                    return
+                text = str(meta.get("text", ""))[:10_000]
+                if text:
+                    store.edit_message(ref, text)
+                    rebuild_bubble(ref)
+                    refresh_chats_list()
+            elif mtype == "del":
+                if target["sender"] == sender:
+                    remove_message_local(ref)
+            else:
+                emoji = str(meta.get("emoji") or "")
+                reactions = dict(target.get("reactions") or {})
+                if emoji in REACTIONS:
+                    reactions[sender] = emoji
+                else:
+                    reactions.pop(sender, None)
+                store.set_reactions(ref, reactions)
+                rebuild_bubble(ref)
+                if emoji in REACTIONS and target["sender"] == me() and not (
+                        state["screen"] == "chat" and state["active_peer"] == peer):
+                    if prefs.get("notify", True):
+                        show_notify(f"{emoji} {display_name(sender)}: {msg_preview(target)[:30]}")
+            return
+
+        # --- обычное сообщение
         text, file_path, filename = None, None, None
         if mtype == "text":
             text = str(meta.get("text", ""))
@@ -1762,17 +2221,34 @@ def main(page: ft.Page):
             if not data.startswith(b"GIF8"):
                 return
             file_path = cache_write(f"{msg_id}.gif", data)
+        elif mtype == "voice":
+            filename = safe_filename(meta.get("filename") or "voice.m4a")
+            file_path = cache_write(f"{msg_id}{safe_ext(filename, '.m4a')}", data)
         else:
             filename = safe_filename(meta.get("filename"))
             file_path = cache_write(f"{msg_id}_{filename}", data)
+        keep = {}
+        if isinstance(meta.get("reply"), dict):
+            r = meta["reply"]
+            keep["reply"] = {"id": str(r.get("id", ""))[:64], "sender": str(r.get("sender", ""))[:32],
+                             "preview": str(r.get("preview", ""))[:120]}
+        if meta.get("fwd"):
+            keep["fwd"] = str(meta["fwd"])[:64]
+        if mtype == "voice":
+            try:
+                keep["dur"] = max(0, min(int(meta.get("dur", 0)), 3600))
+            except Exception:
+                keep["dur"] = 0
+        if gid:
+            keep["group"] = gid
 
-        is_open = state["screen"] == "chat" and state["active_peer"] == sender
-        new_chat = store.ensure_chat(sender)
-        msg = {"id": msg_id, "peer": sender, "sender": sender, "type": mtype, "text": text,
+        is_open = state["screen"] == "chat" and state["active_peer"] == peer
+        new_chat = store.ensure_chat(peer)
+        msg = {"id": msg_id, "peer": peer, "sender": sender, "type": mtype, "text": text,
                "file_path": file_path, "filename": filename, "ts": time.time(), "status": ST_SENT,
-               "is_read": 1 if is_open else 0}
+               "is_read": 1 if is_open else 0, "meta": keep, "edited": 0, "reactions": {}}
         store.add_message(msg)
-        if new_chat:
+        if new_chat and not gid:
             subscribe_peer(sender)
 
         send_ack(sender, msg_id, "delivered")
@@ -1781,29 +2257,165 @@ def main(page: ft.Page):
             if prefs.get("send_read", True):
                 send_ack(sender, msg_id, "read")
         else:
-            if prefs.get("notify", True):
-                body = msg_preview(msg)[:40] if prefs.get("notify_preview", True) else "новое сообщение"
-                show_notify(f"💬 {display_name(sender)}: {body}")
+            notify_incoming(peer, sender, msg)
             refresh_chats_list()
             update_title()
 
-    # ------------------------------------------------------------ отправка сообщений
+    # ------------------------------------------------------------ группы: действия владельца/участника
 
-    def send_outgoing(peer, mtype, text=None, filename=None, data=b""):
-        contact = store.get_contact(peer)
-        if not contact:
-            show_notify("Нет ключей собеседника. Найди его заново через поиск.", error=True)
+    def group_sync(g, extra=()):
+        """Рассылает актуальный состав группы (всем текущим + `extra`, например удалённым)."""
+        meta = {"action": "sync", "name": g["name"], "owner": g["owner"], "members": g["members"], "rev": g["rev"]}
+        to = sorted((set(g["members"]) | set(extra)) - {me()})
+        return send_control("#" + g["id"], "group", meta, recipients=to)
+
+    def create_group(name, members):
+        gid = uuid.uuid4().hex[:20]
+        g = {"id": gid, "name": name[:GROUP_NAME_MAX], "owner": me(),
+             "members": sorted(set(members) | {me()}), "created": time.time(), "rev": 1}
+        store.save_group(g)
+        store.ensure_chat("#" + gid)
+        add_service("#" + gid, f"Ты создаёшь группу «{g['name']}»")
+        group_sync(g)
+        return "#" + gid
+
+    def group_update(peer, name=None, add=(), remove=()):
+        g = group_of(peer)
+        if not g or g["owner"] != me():
             return False
-        if not state["client"]:
-            show_notify("Нет соединения — не отправлено", error=True)
+        old = set(g["members"])
+        if name:
+            g["name"] = name[:GROUP_NAME_MAX]
+        g["members"] = sorted((old | set(add)) - set(remove) | {me()})[:GROUP_MAX]
+        g["rev"] = int(g.get("rev") or 0) + 1
+        store.save_group(g)
+        for n in sorted(set(add) - old):
+            add_service(peer, f"Ты добавляешь {display_name(n)}")
+        for n in sorted(set(remove) & old):
+            add_service(peer, f"Ты удаляешь {display_name(n)}")
+        group_sync(g, extra=set(remove))
+        return True
+
+    def group_leave(peer):
+        g = group_of(peer)
+        if not g:
+            return
+        if me() in g["members"]:
+            send_control(peer, "group", {"action": "leave"})
+        g["members"] = [x for x in g["members"] if x != me()]
+        store.save_group(g)
+
+    # ------------------------------------------------------------ отправка сообщений (через очередь outbox)
+    # Каждое исходящее сообщение кладётся в outbox по строке на получателя. Строка удаляется, когда получатель
+    # пришлёт подписанное «доставлено». Пока подтверждения нет — повторяем (при подключении, когда собеседник
+    # появился в сети, и раз в минуту). Получатель отбрасывает дубли по id и просто подтверждает их ещё раз.
+    # Так сообщения не теряются, даже если сессия на брокере истекла или собеседник зашёл с нового устройства.
+
+    flush_lock = threading.Lock()
+
+    def is_group(peer):
+        return isinstance(peer, str) and peer.startswith("#")
+
+    def group_of(peer):
+        return store.get_group(peer[1:]) if is_group(peer) else None
+
+    def peer_recipients(peer):
+        """Кому реально уходит пакет: [ник] для лички, участники (кроме меня) для группы; None — нельзя."""
+        if is_group(peer):
+            g = group_of(peer)
+            if not g or me() not in g["members"]:
+                return None
+            return [m for m in g["members"] if m != me() and valid_nick(m)]
+        return [peer] if store.get_contact(peer) else None
+
+    def deliver(msg_id, to_nick, mtype, frame, ts, track=True):
+        """Шифрует frame для одного получателя и публикует. Может ходить в сеть за ключами — только фон!"""
+        contact = store.get_contact(to_nick)
+        if not contact:
+            contact = get_peer_keys(to_nick)
+            if not isinstance(contact, dict):
+                return None
+        env = build_message_envelope(state["identity"], me(), to_nick, contact["enc_pub"], msg_id, mtype, frame, ts)
+        info = publish_raw(t_inbox(to_nick), json.dumps(env).encode("utf-8"), qos=1)
+        if info is not None:
+            store.outbox_touch(msg_id, to_nick)
+            if track:
+                track_publish(info, msg_id)
+        return info
+
+    def build_frame(m):
+        """Восстанавливает зашифровываемое содержимое сообщения из базы (для повторной отправки)."""
+        meta = dict(m.get("meta") or {})
+        data = b""
+        if m["type"] == "text":
+            meta["text"] = m.get("text") or ""
+        else:
+            meta["filename"] = m.get("filename")
+            rel = m.get("file_path")
+            if not rel or not os.path.exists(abs_path(rel)):
+                return None
+            with open(abs_path(rel), "rb") as f:
+                data = f.read()
+        return pack_frame(meta, data)
+
+    def flush_outbox(to_nick=None, force=False):
+        if not state["client"] or state["net"] != "online" or not state["user"]:
+            return
+        if not flush_lock.acquire(blocking=False):
+            return
+        try:
+            now = time.time()
+            for row in store.outbox_rows(to_nick, None if force else now - OUTBOX_RETRY):
+                if not state["client"]:
+                    break
+                if now - row["ts"] > OUTBOX_MAX_AGE:
+                    store.outbox_done(row["id"], row["to_nick"])
+                    continue
+                if row["frame"]:
+                    frame = b64d(row["frame"])
+                else:
+                    m = store.get_message(row["id"])
+                    frame = build_frame(m) if m else None
+                    if frame is None:
+                        store.outbox_done(row["id"], row["to_nick"])
+                        continue
+                deliver(row["id"], row["to_nick"], row["mtype"], frame, row["ts"], track=not row["frame"])
+        except Exception:
+            traceback.print_exc()
+        finally:
+            flush_lock.release()
+
+    def outbox_loop():
+        while True:
+            time.sleep(30)
+            try:
+                flush_outbox()
+            except Exception:
+                traceback.print_exc()
+
+    threading.Thread(target=outbox_loop, daemon=True).start()
+
+    def send_outgoing(peer, mtype, text=None, filename=None, data=b"", meta=None):
+        recipients = peer_recipients(peer)
+        if recipients is None:
+            show_notify("Ты больше не участник этой группы" if is_group(peer)
+                        else "Нет ключей собеседника. Найди его заново через поиск.", error=True)
+            return False
+        if not recipients:
+            show_notify("В группе пока нет других участников — добавь кого-нибудь", error=True)
             return False
         msg_id = uuid.uuid4().hex
         now = time.time()
-        meta = {"text": text} if mtype == "text" else {"filename": filename}
-        env = build_message_envelope(state["identity"], me(), peer, contact["enc_pub"], msg_id, mtype,
-                                     pack_frame(meta, data), now)
-        payload = json.dumps(env).encode("utf-8")
-        if len(payload) > 1_000_000:
+        meta = {k: v for k, v in (meta or {}).items() if v}
+        if is_group(peer):
+            meta["group"] = peer[1:]
+        frame_meta = dict(meta)
+        if mtype == "text":
+            frame_meta["text"] = text
+        else:
+            frame_meta["filename"] = filename
+        frame = pack_frame(frame_meta, data)
+        if len(frame) * 4 / 3 + 1500 > 1_000_000:
             show_notify("Слишком большое вложение", error=True)
             return False
 
@@ -1812,22 +2424,47 @@ def main(page: ft.Page):
             file_path = cache_write(f"{msg_id}.jpg", data)
         elif mtype == "gif":
             file_path = cache_write(f"{msg_id}.gif", data)
+        elif mtype == "voice":
+            file_path = cache_write(f"{msg_id}{safe_ext(filename or '', '.m4a')}", data)
         elif mtype in ("file", "video"):
             file_path = cache_write(f"{msg_id}_{safe_filename(filename)}", data)
         msg = {"id": msg_id, "peer": peer, "sender": me(), "type": mtype, "text": text, "file_path": file_path,
-               "filename": filename, "ts": now, "status": ST_PENDING, "is_read": 1}
+               "filename": filename, "ts": now, "status": ST_PENDING, "is_read": 1, "meta": meta,
+               "edited": 0, "reactions": {}}
         store.add_message(msg)
-
-        info = publish_raw(t_inbox(peer), payload, qos=1)
-        if info is None:
-            store.delete_message(msg_id)
-            cache_remove(file_path)
-            show_notify("Нет соединения — не отправлено", error=True)
-            return False
-        track_publish(info, msg_id)
+        for r in recipients:
+            store.outbox_add(msg_id, r, mtype, None, now)
         if state["screen"] == "chat" and state["active_peer"] == peer and chat_view["list"] is not None:
             append_bubble(msg)
+        if not state["client"] or state["net"] != "online":
+            show_notify("Нет соединения — сообщение уйдёт, когда появится сеть")
+        else:
+            page.run_thread(lambda: [deliver(msg_id, r, mtype, frame, now) for r in recipients])
         return True
+
+    def send_control(peer, ctype, meta, recipients=None):
+        """Служебный пакет (правка, удаление, реакция, группа) — тоже через outbox, чтобы точно дошёл."""
+        recipients = recipients if recipients is not None else (peer_recipients(peer) or [])
+        if not recipients:
+            return False
+        meta = dict(meta)
+        if is_group(peer):
+            meta["group"] = peer[1:]
+        msg_id = uuid.uuid4().hex
+        now = time.time()
+        frame = pack_frame(meta)
+        for r in recipients:
+            store.outbox_add(msg_id, r, ctype, b64e(frame), now)
+        if state["client"] and state["net"] == "online":
+            page.run_thread(lambda: [deliver(msg_id, r, ctype, frame, now, track=False) for r in recipients])
+        return True
+
+    def add_service(peer, text):
+        """Локальная служебная строка в чате («Аня добавила Борю»)."""
+        m = {"id": uuid.uuid4().hex, "peer": peer, "sender": "~", "type": "service", "text": text,
+             "file_path": None, "filename": None, "ts": time.time(), "status": ST_READ, "is_read": 1}
+        store.add_message(m)
+        append_bubble(m)
 
     def handle_chat_file(path, name):
         peer = state["active_peer"]
@@ -1858,7 +2495,7 @@ def main(page: ft.Page):
             if not data:
                 show_notify("Ошибка обработки фото", error=True)
                 return
-            send_outgoing(peer, "image", filename=safe_filename(name), data=data)
+            send_outgoing(peer, "image", filename=safe_filename(name), data=data, meta=take_reply_meta())
             return
 
         if size > MAX_FILE_BYTES:
@@ -1875,7 +2512,7 @@ def main(page: ft.Page):
             return
         if kind == "gif" and not data.startswith(b"GIF8"):
             kind = "file"  # файл с расширением .gif, но не GIF — получатель такой отбросил бы
-        send_outgoing(peer, kind, filename=safe_filename(name), data=data)
+        send_outgoing(peer, kind, filename=safe_filename(name), data=data, meta=take_reply_meta())
 
     def downloads_dir():
         d = prefs.get("downloads_dir")
@@ -2030,11 +2667,21 @@ def main(page: ft.Page):
             padding=ft.padding.symmetric(horizontal=12, vertical=4))], alignment=ft.MainAxisAlignment.CENTER)
 
     def build_bubble(m):
-        is_me = (m["sender"] == me())
         mtype = m.get("type", "text")
+        if mtype == "service":
+            wrap = ft.Container(content=ft.Row([ft.Container(
+                content=ft.Text(m.get("text") or "", size=12, color="white", text_align=ft.TextAlign.CENTER),
+                bgcolor=ft.Colors.with_opacity(0.35, "black"), border_radius=12,
+                padding=ft.padding.symmetric(horizontal=12, vertical=4))], alignment=ft.MainAxisAlignment.CENTER,
+                wrap=True), key=m["id"])
+            chat_view.setdefault("bubbles", {})[m["id"]] = wrap
+            return wrap
+        is_me = (m["sender"] == me())
+        meta = m.get("meta") if isinstance(m.get("meta"), dict) else {}
         fs = int(appearance.get("font_size") or 15)
         fg = T["bubble_out_text"] if is_me else T["text"]
         meta_color = ft.Colors.with_opacity(0.6, fg)
+        accent_line = "#FFFFFF" if is_me and T["dark"] else T["accent"]
         media_only = False
 
         if mtype in ("image", "gif"):
@@ -2067,6 +2714,8 @@ def main(page: ft.Page):
                 ], spacing=10, tight=True),
                 padding=4, border_radius=12, ink=True,
                 on_click=lambda e, r=m.get("file_path"), fn=vname: open_video(r, fn))
+        elif mtype == "voice":
+            content_widget = voice_widget(m, fg, meta_color)
         elif mtype == "file":
             fname = m.get("filename") or "file"
             rel = m.get("file_path")
@@ -2093,33 +2742,310 @@ def main(page: ft.Page):
             big = prefs.get("big_emoji", True) and is_emoji_only(txt)
             content_widget = ft.Text(txt, size=fs * 2.6 if big else fs, color=fg, selectable=True)
 
-        footer = [ft.Text(fmt_time(m["ts"]), size=10, color=meta_color)]
+        top = []
+        if is_group(m["peer"]) and not is_me:  # в группе подписываем автора входящих
+            ga, _ = AVATAR_GRADIENTS[int(hashlib.md5(m["sender"].encode()).hexdigest()[:4], 16) % len(AVATAR_GRADIENTS)]
+            top.append(ft.Container(content=ft.Text(display_name(m["sender"]), size=13, weight=ft.FontWeight.BOLD,
+                                                    color=ga), on_click=lambda e, n=m["sender"]: open_profile(n),
+                                    padding=ft.padding.only(left=4 if media_only else 0)))
+        if meta.get("fwd"):
+            top.append(ft.Row([ft.Icon(ft.Icons.SHORTCUT_ROUNDED, size=14, color=accent_line),
+                               ft.Text(f"Переслано от {meta['fwd']}", size=12, italic=True, color=accent_line)],
+                              spacing=4, tight=True))
+        rp = meta.get("reply")
+        if isinstance(rp, dict):
+            top.append(ft.Container(
+                content=ft.Column([
+                    ft.Text(display_name(rp.get("sender") or "") if rp.get("sender") else "Сообщение", size=12,
+                            weight=ft.FontWeight.BOLD, color=accent_line, max_lines=1),
+                    ft.Text(rp.get("preview") or "", size=12, color=meta_color, max_lines=2,
+                            overflow=ft.TextOverflow.ELLIPSIS),
+                ], spacing=0, tight=True),
+                border=ft.border.only(left=ft.BorderSide(3, accent_line)), border_radius=4,
+                bgcolor=ft.Colors.with_opacity(0.08, fg), padding=ft.padding.only(left=8, right=8, top=3, bottom=3),
+                on_click=lambda e, rid=rp.get("id"): scroll_to_message(rid), ink=True))
+
+        footer = []
+        if m.get("edited"):
+            footer.append(ft.Text("изменено", size=10, italic=True, color=meta_color))
+        footer.append(ft.Text(fmt_time(m["ts"]), size=10, color=meta_color))
         if is_me:
             icon_name, color = tick_style(m.get("status", ST_PENDING))
             tick = ft.Icon(icon_name, size=14, color=color)
             chat_view["ticks"][m["id"]] = tick
             footer.append(tick)
 
+        body = top + [content_widget]
+        reactions = m.get("reactions") if isinstance(m.get("reactions"), dict) else {}
+        if reactions:
+            counts = {}
+            for who, em in reactions.items():
+                counts.setdefault(em, []).append(who)
+            chips = []
+            for em, who in sorted(counts.items(), key=lambda x: -len(x[1])):
+                mine = me() in who
+                chips.append(ft.Container(
+                    content=ft.Text(f"{em} {len(who)}" if len(who) > 1 or is_group(m["peer"]) else em, size=13,
+                                    color=fg),
+                    bgcolor=ft.Colors.with_opacity(0.28 if mine else 0.1, accent_line), border_radius=12,
+                    border=ft.border.all(1, accent_line) if mine else None,
+                    padding=ft.padding.symmetric(horizontal=7, vertical=2),
+                    tooltip=", ".join(display_name(w) for w in who),
+                    on_click=lambda e, x=em: toggle_reaction(m["id"], x)))
+            body.append(ft.Row(chips, spacing=4, wrap=True, tight=True))
+        body.append(ft.Row(footer, spacing=3, alignment=ft.MainAxisAlignment.END, tight=True))
+
         r_big, r_small = 18, 5
         bubble = ft.Container(
-            content=ft.Column([content_widget,
-                               ft.Row(footer, spacing=3, alignment=ft.MainAxisAlignment.END, tight=True)],
-                              tight=True, spacing=3,
-                              horizontal_alignment=ft.CrossAxisAlignment.END),
+            content=ft.Column(body, tight=True, spacing=3, horizontal_alignment=ft.CrossAxisAlignment.END
+                              if not top else ft.CrossAxisAlignment.START),
             bgcolor=T["bubble_out"] if is_me else T["bubble_in"],
             padding=ft.padding.all(4) if media_only else ft.padding.only(left=12, right=10, top=7, bottom=5),
             border_radius=ft.border_radius.only(top_left=r_big, top_right=r_big,
                                                 bottom_left=r_big if is_me else r_small,
                                                 bottom_right=r_small if is_me else r_big),
             shadow=ft.BoxShadow(blur_radius=3, color=ft.Colors.with_opacity(0.15, "black"), offset=ft.Offset(0, 1)),
+            on_long_press=lambda e: open_message_menu(m["id"]),
         )
+        bubble = ft.GestureDetector(content=bubble, on_secondary_tap=lambda e: open_message_menu(m["id"]))
         # Column с выравниванием даёт пузырю «мягкую» ширину: короткий текст — узкий пузырь, длинный
         # переносится по ширине окна. Раньше ширина была жёстко 260 px, и на ПК длинные сообщения были «столбиком».
         pad = bubble_side_pad()
-        return ft.Container(
-            content=ft.Column([bubble], horizontal_alignment=ft.CrossAxisAlignment.END if is_me
-                              else ft.CrossAxisAlignment.START, spacing=0),
-            padding=ft.padding.only(left=pad) if is_me else ft.padding.only(right=pad))
+        row = [bubble]
+        if is_group(m["peer"]) and not is_me:
+            row = [ft.Container(content=make_avatar_widget(m["sender"], avatar_path_of(m["sender"]), radius=15),
+                                on_click=lambda e, n=m["sender"]: open_profile(n), margin=ft.margin.only(right=6)),
+                   ft.Column([bubble], spacing=0, expand=True, horizontal_alignment=ft.CrossAxisAlignment.START)]
+            inner = ft.Row(row, vertical_alignment=ft.CrossAxisAlignment.END, spacing=0)
+        else:
+            inner = ft.Column(row, horizontal_alignment=ft.CrossAxisAlignment.END if is_me
+                              else ft.CrossAxisAlignment.START, spacing=0)
+        wrap = ft.Container(content=inner, key=m["id"],
+                            padding=ft.padding.only(left=pad) if is_me else ft.padding.only(right=pad))
+        chat_view.setdefault("bubbles", {})[m["id"]] = wrap
+        return wrap
+
+    def scroll_to_message(msg_id):
+        lst = chat_view.get("list")
+        if lst is None or not msg_id or msg_id not in chat_view.get("bubbles", {}):
+            show_notify("Сообщение не найдено (возможно, удалено)")
+            return
+        try:
+            lst.scroll_to(key=msg_id, duration=350)
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------ голосовые: воспроизведение
+    AudioCls = fta.Audio if fta else getattr(ft, "Audio", None)
+    voice = {"id": None, "ctrl": None, "dur": 0, "state": None}
+
+    def voice_widget(m, fg, meta_color):
+        meta = m.get("meta") if isinstance(m.get("meta"), dict) else {}
+        playing = voice["id"] == m["id"] and voice["state"] == "playing"
+        icon = ft.Icon(ft.Icons.PAUSE_ROUNDED if playing else ft.Icons.PLAY_ARROW_ROUNDED, color="white", size=28)
+        bar = ft.ProgressBar(value=0, width=150, height=4, color=fg, bgcolor=ft.Colors.with_opacity(0.25, fg),
+                             border_radius=2)
+        lbl = ft.Text(fmt_duration(meta.get("dur", 0)), size=11, color=meta_color)
+        chat_view.setdefault("voice_ui", {})[m["id"]] = (icon, bar, lbl, meta.get("dur", 0))
+        return ft.Row([
+            ft.Container(content=icon, width=44, height=44, border_radius=22, bgcolor=T["accent"],
+                         alignment=ft.alignment.center, ink=True, on_click=lambda e: toggle_voice(m["id"]),
+                         tooltip="Слушать"),
+            ft.Column([ft.Row([ft.Icon(ft.Icons.MIC_ROUNDED, size=14, color=meta_color), bar], spacing=4, tight=True),
+                       lbl], spacing=4, tight=True),
+        ], spacing=10, tight=True)
+
+    def voice_ui_update(pos_ms=None):
+        ui_ = chat_view.get("voice_ui", {}).get(voice["id"])
+        if not ui_:
+            return
+        icon, bar, lbl, dur = ui_
+        icon.name = ft.Icons.PAUSE_ROUNDED if voice["state"] == "playing" else ft.Icons.PLAY_ARROW_ROUNDED
+        total = (voice["dur"] or dur * 1000) or 1
+        if pos_ms is not None:
+            bar.value = max(0.0, min(1.0, pos_ms / total))
+            lbl.value = f"{fmt_duration(pos_ms / 1000)} / {fmt_duration(total / 1000)}"
+        if voice["state"] in ("completed", "stopped"):
+            bar.value = 0
+            lbl.value = fmt_duration(dur)
+        safe_update()
+
+    def stop_voice():
+        ctrl = voice["ctrl"]
+        old = voice["id"]
+        voice.update({"id": None, "ctrl": None, "state": None, "dur": 0})
+        if ctrl is not None:
+            try:
+                ctrl.release()
+            except Exception:
+                pass
+            if ctrl in page.overlay:
+                page.overlay.remove(ctrl)
+        ui_ = chat_view.get("voice_ui", {}).get(old)
+        if ui_:
+            ui_[0].name, ui_[1].value, ui_[2].value = ft.Icons.PLAY_ARROW_ROUNDED, 0, fmt_duration(ui_[3])
+        safe_update()
+
+    def toggle_voice(msg_id):
+        m = store.get_message(msg_id)
+        if not m or not m.get("file_path") or not os.path.exists(abs_path(m["file_path"])):
+            show_notify("Файл голосового не найден", error=True)
+            return
+        if voice["id"] == msg_id and voice["ctrl"] is not None:
+            try:
+                if voice["state"] == "playing":
+                    voice["ctrl"].pause()
+                    voice["state"] = "paused"
+                else:
+                    voice["ctrl"].resume()
+                    voice["state"] = "playing"
+            except Exception:
+                traceback.print_exc()
+            voice_ui_update()
+            return
+        stop_voice()
+        if AudioCls is None:
+            open_file_external(m["file_path"])  # нет плеера во Flet — открываем системным
+            return
+
+        def on_state(e):
+            st = getattr(getattr(e, "state", None), "value", None) or str(e.data)
+            voice["state"] = st
+            voice_ui_update()
+            if st == "completed":
+                stop_voice()
+
+        def on_pos(e):
+            voice_ui_update(getattr(e, "position", None) or int(e.data or 0))
+
+        def on_dur(e):
+            voice["dur"] = getattr(e, "duration", None) or int(e.data or 0)
+
+        kw = {"src_base64": file_b64(m["file_path"])} if page.web else {"src": abs_path(m["file_path"])}
+        ctrl = AudioCls(autoplay=True, on_state_changed=on_state, on_position_changed=on_pos,
+                        on_duration_changed=on_dur, **kw)
+        voice.update({"id": msg_id, "ctrl": ctrl, "state": "playing", "dur": 0})
+        page.overlay.append(ctrl)
+        voice_ui_update()
+
+    # ------------------------------------------------------------ действия с сообщением
+
+    def toggle_reaction(msg_id, emoji):
+        m = store.get_message(msg_id)
+        if not m:
+            return
+        reactions = dict(m.get("reactions") or {})
+        if reactions.get(me()) == emoji:
+            reactions.pop(me(), None)
+            emoji = ""
+        else:
+            reactions[me()] = emoji
+        store.set_reactions(msg_id, reactions)
+        rebuild_bubble(msg_id)
+        if m["sender"] == "~":
+            return
+        send_control(m["peer"], "react", {"ref": msg_id, "emoji": emoji})
+
+    def start_reply(msg_id):
+        m = store.get_message(msg_id)
+        if m and m["type"] != "service" and chat_view.get("set_mode"):
+            chat_view["set_mode"]("reply", m)
+
+    def copy_message(m):
+        page.set_clipboard(m.get("text") or "")
+        show_notify("Текст скопирован")
+
+    def delete_for_all(m):
+        def go():
+            if send_control(m["peer"], "del", {"ref": m["id"]}) or not peer_recipients(m["peer"]):
+                remove_message_local(m["id"])
+        confirm("Удалить у всех?", "Сообщение исчезнет и у собеседника" + (", и у всех участников группы" if
+                is_group(m["peer"]) else "") + ". Если он сейчас не в сети — удалится, когда он появится.",
+                go, yes_text="Удалить")
+
+    def open_message_menu(msg_id):
+        m = store.get_message(msg_id)
+        if not m or m["type"] == "service":
+            return
+        mine = m["sender"] == me()
+        can_send = peer_recipients(m["peer"]) is not None
+
+        def act(fn):
+            def h(e):
+                close_dialog()
+                fn()
+            return h
+
+        def item(icon, text, fn, color=None):
+            return ft.ListTile(leading=ft.Icon(icon, color=color or T["muted"]),
+                               title=ft.Text(text, color=color or T["text"]), on_click=act(fn), dense=True)
+
+        my_r = (m.get("reactions") or {}).get(me())
+        emoji_row = ft.Row([ft.Container(content=ft.Text(em, size=24), padding=6, border_radius=20, ink=True,
+                                         bgcolor=ft.Colors.with_opacity(0.25, T["accent"]) if em == my_r else None,
+                                         on_click=act(lambda x=em: toggle_reaction(m["id"], x)))
+                            for em in REACTIONS], wrap=True, spacing=2, alignment=ft.MainAxisAlignment.CENTER)
+        items = []
+        if can_send:
+            items.append(item(ft.Icons.REPLY_ROUNDED, "Ответить", lambda: start_reply(m["id"])))
+        if m["type"] == "text":
+            items.append(item(ft.Icons.COPY_ROUNDED, "Копировать", lambda: copy_message(m)))
+        if mine and m["type"] == "text" and can_send:
+            items.append(item(ft.Icons.EDIT_OUTLINED, "Изменить", lambda: chat_view["set_mode"]("edit", m)))
+        items.append(item(ft.Icons.SHORTCUT_ROUNDED, "Переслать", lambda: open_forward(m)))
+        if m["type"] in ("file", "video", "image", "gif", "voice") and m.get("file_path"):
+            items.append(item(ft.Icons.DOWNLOAD_ROUNDED, "Сохранить в Загрузки",
+                              lambda: save_to_downloads(m["file_path"], m.get("filename") or
+                                                        os.path.basename(m["file_path"]))))
+        items.append(item(ft.Icons.DELETE_OUTLINE, "Удалить у меня", lambda: remove_message_local(m["id"]),
+                          T["danger"]))
+        if mine and can_send:
+            items.append(item(ft.Icons.DELETE_FOREVER_OUTLINED, "Удалить у всех", lambda: delete_for_all(m),
+                              T["danger"]))
+        open_dialog(ft.AlertDialog(
+            content=ft.Column([emoji_row if can_send else ft.Container(), ft.Divider(height=1), *items],
+                              tight=True, spacing=0, width=320, scroll=ft.ScrollMode.AUTO),
+            content_padding=ft.padding.symmetric(horizontal=8, vertical=12)))
+
+    def open_forward(m):
+        chats = []
+        for peer in store.chat_peers():
+            if peer != m["peer"] and peer_recipients(peer):
+                last = store.last_message(peer)
+                chats.append((last["ts"] if last else 0, peer))
+        chats.sort(reverse=True)
+        if not chats:
+            show_notify("Некуда пересылать — нет других чатов", error=True)
+            return
+
+        def go(peer):
+            close_dialog()
+
+            def work():
+                data = b""
+                if m["type"] != "text":
+                    rel = m.get("file_path")
+                    if not rel or not os.path.exists(abs_path(rel)):
+                        show_notify("Файл не найден — переслать нельзя", error=True)
+                        return
+                    with open(abs_path(rel), "rb") as f:
+                        data = f.read()
+                fwd = (m.get("meta") or {}).get("fwd") or display_name(m["sender"])
+                extra = {"fwd": fwd}
+                if m["type"] == "voice":
+                    extra["dur"] = (m.get("meta") or {}).get("dur", 0)
+                if send_outgoing(peer, m["type"], text=m.get("text"), filename=m.get("filename"), data=data,
+                                 meta=extra):
+                    show_notify(f"Переслано: {display_name(peer)}")
+            page.run_thread(work)
+
+        tiles = [ft.ListTile(leading=make_avatar_widget(p, avatar_path_of(p), radius=18),
+                             title=ft.Text(display_name(p), color=T["text"]), on_click=lambda e, p=p: go(p), dense=True)
+                 for _, p in chats[:40]]
+        open_dialog(ft.AlertDialog(
+            title=ft.Text("Переслать в…", weight=ft.FontWeight.BOLD),
+            content=ft.Column(tiles, tight=True, scroll=ft.ScrollMode.AUTO, width=320, height=min(420, 56 * len(tiles))),
+            actions=[ft.TextButton("Отмена", on_click=lambda e: close_dialog())]))
 
     def append_bubble(msg):
         with render_lock:  # входящее приходит из фонового потока — не мешаем перерисовке экрана
@@ -2137,7 +3063,8 @@ def main(page: ft.Page):
         rows = store.unread_incoming(peer, me())
         if prefs.get("send_read", True):
             for r in rows:
-                send_ack(peer, r["id"], "read")
+                if valid_nick(r["sender"]):
+                    send_ack(r["sender"], r["id"], "read")
         store.mark_read([r["id"] for r in rows])
         update_title()
 
@@ -2195,6 +3122,33 @@ def main(page: ft.Page):
     # ------------------------------------------------------------ чат: экран
 
     @locked
+    def take_reply_meta():
+        """{"reply": …} для отправляемого сообщения, если включён режим ответа."""
+        if chat_view.get("mode") != "reply" or not chat_view.get("mode_msg"):
+            return {}
+        m = chat_view["mode_msg"]
+        if chat_view.get("set_mode"):
+            chat_view["set_mode"](None)
+        return {"reply": {"id": m["id"], "sender": m["sender"], "preview": msg_preview(m)[:120]}}
+
+    RecCls = ftar.AudioRecorder if ftar else getattr(ft, "AudioRecorder", None)
+    recorder = {"ctrl": None}
+
+    def recorder_available():
+        return RecCls is not None
+
+    def get_recorder():
+        if RecCls is None:
+            return None
+        if recorder["ctrl"] is None:
+            enc_enum = ftar.AudioEncoder if ftar else getattr(ft, "AudioEncoder", None)
+            kw = {"audio_encoder": enc_enum.AACLC} if enc_enum else {}
+            ctrl = RecCls(bit_rate=32000, sample_rate=22050, channels_num=1, **kw)  # ~4 КБ/с — 2 минуты ≈ 500 КБ
+            page.overlay.append(ctrl)
+            page.update()
+            recorder["ctrl"] = ctrl
+        return recorder["ctrl"]
+
     def render_chat_room(peer_nick):
         close_layer(update=False)
         state["screen"] = "chat"
@@ -2205,7 +3159,11 @@ def main(page: ft.Page):
 
         chat_list = ft.ListView(expand=True, spacing=6, auto_scroll=True,
                                 padding=ft.padding.symmetric(horizontal=10, vertical=12))
-        chat_view.update({"list": chat_list, "peer": peer_nick, "ticks": {}, "last_day": None})
+        stop_voice()
+        chat_view.update({"list": chat_list, "peer": peer_nick, "ticks": {}, "last_day": None, "bubbles": {},
+                          "voice_ui": {}, "mode": None, "mode_msg": None})
+        grp = group_of(peer_nick)
+        can_send = peer_recipients(peer_nick) is not None
         msgs = store.messages(peer_nick)
         for m in msgs:
             d = day_key(m["ts"])
@@ -2231,12 +3189,58 @@ def main(page: ft.Page):
             hint_style=ft.TextStyle(color=T["faint"]),
             content_padding=ft.padding.symmetric(horizontal=4, vertical=12))
 
+        # ---- режим ответа / правки (полоска над полем ввода)
+        mode_title = ft.Text("", size=13, weight=ft.FontWeight.BOLD, color=T["accent"], max_lines=1)
+        mode_text = ft.Text("", size=12, color=T["muted"], max_lines=1, overflow=ft.TextOverflow.ELLIPSIS)
+        mode_icon = ft.Icon(ft.Icons.REPLY_ROUNDED, color=T["accent"], size=22)
+        mode_bar = ft.Container(visible=False, padding=ft.padding.only(left=10, right=2, top=2, bottom=2))
+
+        def set_mode(kind, m=None):
+            chat_view["mode"], chat_view["mode_msg"] = (kind, m) if m else (None, None)
+            mode_bar.visible = bool(m)
+            if m and kind == "reply":
+                mode_icon.name = ft.Icons.REPLY_ROUNDED
+                mode_title.value = f"Ответ {display_name(m['sender'])}"
+                mode_text.value = msg_preview(m)[:100]
+            elif m and kind == "edit":
+                mode_icon.name = ft.Icons.EDIT_OUTLINED
+                mode_title.value = "Редактирование"
+                mode_text.value = (m.get("text") or "")[:100]
+                msg_input.value = m.get("text") or ""
+            else:
+                mode_title.value = mode_text.value = ""
+                if chat_view.get("was_edit"):
+                    msg_input.value = ""
+            chat_view["was_edit"] = kind == "edit" and bool(m)
+            safe_update()
+            try:
+                msg_input.focus()
+            except Exception:
+                pass
+
+        chat_view["set_mode"] = set_mode
+        mode_bar.content = ft.Row([mode_icon, ft.Container(width=2, height=34, bgcolor=T["accent"]),
+                                   ft.Column([mode_title, mode_text], spacing=0, expand=True, tight=True),
+                                   icon_btn(ft.Icons.CLOSE_ROUNDED, lambda e: set_mode(None), "Отмена")],
+                                  spacing=8, vertical_alignment=ft.CrossAxisAlignment.CENTER)
+
         def send_click(e):
             text = (msg_input.value or "").strip()
             if not text:
                 return
-            if send_outgoing(peer_nick, "text", text=text):
+            if chat_view.get("mode") == "edit":
+                m = store.get_message(chat_view["mode_msg"]["id"])
+                if m and text != m.get("text"):
+                    store.edit_message(m["id"], text)
+                    rebuild_bubble(m["id"])
+                    send_control(peer_nick, "edit", {"ref": m["id"], "text": text})
+                set_mode(None)
                 msg_input.value = ""
+                safe_update()
+                return
+            if send_outgoing(peer_nick, "text", text=text, meta=take_reply_meta()):
+                msg_input.value = ""
+                set_mode(None)
                 safe_update()
                 try:
                     msg_input.focus()
@@ -2256,8 +3260,9 @@ def main(page: ft.Page):
                 if len(data) > MAX_FILE_BYTES:
                     show_notify(f"GIF слишком большой (макс {MAX_FILE_BYTES // 1000} КБ)", error=True)
                     return
-                if send_outgoing(peer_nick, "gif", filename=safe_filename(name), data=data):
+                if send_outgoing(peer_nick, "gif", filename=safe_filename(name), data=data, meta=take_reply_meta()):
                     emoji_panel.visible = False
+                    set_mode(None)
                     safe_update()
             page.run_thread(go)
 
@@ -2281,17 +3286,21 @@ def main(page: ft.Page):
                            overflow=ft.TextOverflow.ELLIPSIS, color=T["text"])
         chat_view["avatar_box"], chat_view["name_lbl"] = avatar_box, name_lbl
 
+        if grp:
+            menu_items = [ft.PopupMenuItem(text="О группе", icon=ft.Icons.GROUPS_OUTLINED,
+                                           on_click=lambda e: open_profile(peer_nick))]
+        else:
+            menu_items = [ft.PopupMenuItem(text="Профиль", icon=ft.Icons.PERSON_OUTLINE,
+                                           on_click=lambda e: open_profile(peer_nick)),
+                          ft.PopupMenuItem(text="Проверить ключи", icon=ft.Icons.LOCK_OUTLINE,
+                                           on_click=lambda e: show_fingerprints(peer_nick))]
         menu = ft.PopupMenuButton(
             icon=ft.Icons.MORE_VERT, icon_color=T["muted"], tooltip="Ещё",
-            items=[
-                ft.PopupMenuItem(text="Профиль", icon=ft.Icons.PERSON_OUTLINE,
-                                 on_click=lambda e: open_profile(peer_nick)),
-                ft.PopupMenuItem(text="Проверить ключи", icon=ft.Icons.LOCK_OUTLINE,
-                                 on_click=lambda e: show_fingerprints(peer_nick)),
+            items=menu_items + [
                 ft.PopupMenuItem(),
                 ft.PopupMenuItem(text="Очистить историю", icon=ft.Icons.CLEANING_SERVICES_OUTLINED,
                                  on_click=lambda e: ask_clear_history(peer_nick)),
-                ft.PopupMenuItem(text="Удалить чат", icon=ft.Icons.DELETE_OUTLINE,
+                ft.PopupMenuItem(text="Покинуть группу" if grp else "Удалить чат", icon=ft.Icons.DELETE_OUTLINE,
                                  on_click=lambda e: ask_delete_chat(peer_nick)),
             ])
 
@@ -2303,7 +3312,8 @@ def main(page: ft.Page):
                 expand=True, on_click=lambda e: open_profile(peer_nick), border_radius=12, ink=True,
                 padding=ft.padding.symmetric(horizontal=4, vertical=2)),
             icon_btn(ft.Icons.LOCK, lambda e: show_fingerprints(peer_nick), "Отпечаток ключа",
-                     color=T["danger"] if peer_nick in state["key_alerts"] else T["online"], size=20),
+                     color=T["danger"] if peer_nick in state["key_alerts"] else T["online"], size=20)
+            if not grp else ft.Container(),
             menu,
         ])
 
@@ -2320,23 +3330,113 @@ def main(page: ft.Page):
                                  on_click=lambda e: pick_file(handle_chat_file, "any")),
             ])
 
+        # ---- голосовое: запись
+        rec_lbl = ft.Text("0:00", size=15, color=T["text"], weight=ft.FontWeight.W_500)
+        rec_dot = ft.Container(width=12, height=12, border_radius=6, bgcolor=T["danger"])
+        rec_state = {"on": False, "t0": 0.0, "path": None}
+
+        def rec_ticker():
+            while rec_state["on"]:
+                el = time.time() - rec_state["t0"]
+                rec_lbl.value = f"{fmt_duration(el)} / {fmt_duration(VOICE_MAX_SEC)}"
+                rec_dot.opacity = 1.0 if int(el * 2) % 2 == 0 else 0.3
+                safe_update()
+                if el >= VOICE_MAX_SEC:
+                    finish_rec(True)
+                    break
+                time.sleep(0.5)
+
+        def start_rec(e):
+            def work():
+                ctrl = get_recorder()
+                if ctrl is None:
+                    show_notify("Запись голоса на этом устройстве недоступна", error=True)
+                    return
+                try:
+                    if not ctrl.has_permission():
+                        show_notify("Нет доступа к микрофону — разреши его в настройках системы", error=True)
+                        return
+                    path = abs_path(f"{CACHE_REL}/rec_{uuid.uuid4().hex[:10]}.m4a")
+                    if not ctrl.start_recording(path):
+                        raise RuntimeError("recorder did not start")
+                except Exception:
+                    traceback.print_exc()
+                    show_notify("Не удалось начать запись. Проверь микрофон.", error=True)
+                    return
+                rec_state.update(on=True, t0=time.time(), path=path)
+                input_row.visible, rec_row.visible = False, True
+                safe_update()
+                threading.Thread(target=rec_ticker, daemon=True).start()
+            page.run_thread(work)
+
+        def finish_rec(send):
+            if not rec_state["on"]:
+                return
+            rec_state["on"] = False
+            dur = time.time() - rec_state["t0"]
+            input_row.visible, rec_row.visible = True, False
+            safe_update()
+
+            def work():
+                out = None
+                try:
+                    out = recorder["ctrl"].stop_recording()
+                except Exception:
+                    traceback.print_exc()
+                path = out if out and not str(out).startswith("blob:") and os.path.exists(out) else rec_state["path"]
+                try:
+                    data = open(path, "rb").read() if send and dur >= 0.8 and os.path.exists(path) else b""
+                except Exception:
+                    data = b""
+                try:
+                    os.remove(path)
+                except Exception:
+                    pass
+                if not send:
+                    return
+                if not data:
+                    show_notify("Слишком короткое голосовое", error=True)
+                    return
+                if len(data) > MAX_FILE_BYTES:
+                    show_notify("Голосовое слишком большое", error=True)
+                    return
+                meta = take_reply_meta()
+                meta["dur"] = int(round(dur))
+                if send_outgoing(peer_nick, "voice", filename="voice.m4a", data=data, meta=meta):
+                    set_mode(None)
+            page.run_thread(work)
+
+        rec_row = ft.Row([
+            icon_btn(ft.Icons.DELETE_OUTLINE, lambda e: finish_rec(False), "Отменить", color=T["danger"]),
+            rec_dot, rec_lbl, ft.Text("идёт запись…", size=13, color=T["muted"], expand=True),
+            ft.Container(content=ft.Icon(ft.Icons.SEND_ROUNDED, color="white", size=22), width=48, height=48,
+                         border_radius=24, bgcolor=T["accent"], alignment=ft.alignment.center,
+                         on_click=lambda e: finish_rec(True), tooltip="Отправить голосовое", ink=True),
+        ], spacing=8, visible=False, vertical_alignment=ft.CrossAxisAlignment.CENTER)
+        voice_ok = not page.web and recorder_available()
+        input_row = ft.Row([
+            ft.Container(
+                content=ft.Row([
+                    icon_btn(ft.Icons.EMOJI_EMOTIONS_OUTLINED, toggle_panel, "Эмодзи и GIF"),
+                    msg_input,
+                    attach,
+                    icon_btn(ft.Icons.MIC_NONE_ROUNDED, start_rec, f"Голосовое (до {VOICE_MAX_SEC // 60} мин)")
+                    if voice_ok else ft.Container(),
+                ], spacing=0, vertical_alignment=ft.CrossAxisAlignment.END),
+                bgcolor=T["input"], border_radius=26, expand=True, padding=ft.padding.symmetric(horizontal=2)),
+            ft.Container(content=ft.Icon(ft.Icons.SEND_ROUNDED, color="white", size=22), width=48, height=48,
+                         border_radius=24, bgcolor=T["accent"], alignment=ft.alignment.center,
+                         on_click=send_click, tooltip="Отправить (Enter). Новая строка — Shift+Enter",
+                         ink=True),
+        ], spacing=8, vertical_alignment=ft.CrossAxisAlignment.END)
+        if can_send:
+            composer_body = [emoji_panel, mode_bar, input_row, rec_row]
+        else:
+            composer_body = [ft.Container(content=ft.Text("Ты больше не участник этой группы", color=T["muted"],
+                                                          text_align=ft.TextAlign.CENTER), padding=12,
+                                          alignment=ft.alignment.center)]
         composer = ft.Container(
-            content=ft.Column([
-                emoji_panel,
-                ft.Row([
-                    ft.Container(
-                        content=ft.Row([
-                            icon_btn(ft.Icons.EMOJI_EMOTIONS_OUTLINED, toggle_panel, "Эмодзи и GIF"),
-                            msg_input,
-                            attach,
-                        ], spacing=0, vertical_alignment=ft.CrossAxisAlignment.END),
-                        bgcolor=T["input"], border_radius=26, expand=True, padding=ft.padding.symmetric(horizontal=2)),
-                    ft.Container(content=ft.Icon(ft.Icons.SEND_ROUNDED, color="white", size=22), width=48, height=48,
-                                 border_radius=24, bgcolor=T["accent"], alignment=ft.alignment.center,
-                                 on_click=send_click, tooltip="Отправить (Enter). Новая строка — Shift+Enter",
-                                 ink=True),
-                ], spacing=8, vertical_alignment=ft.CrossAxisAlignment.END),
-            ], spacing=8, tight=True),
+            content=ft.Column(composer_body, spacing=8, tight=True),
             bgcolor=T["panel"], padding=ft.padding.only(left=8, right=8, top=8, bottom=14 if is_mobile else 8),
         )
 
@@ -2358,6 +3458,8 @@ def main(page: ft.Page):
         store.clear_history(peer)
 
     def do_delete_chat(peer):
+        if is_group(peer):
+            group_leave(peer)
         for rel in store.peer_files(peer):
             cache_remove(rel)
         c = store.get_contact(peer)
@@ -2381,6 +3483,14 @@ def main(page: ft.Page):
         def go():
             do_delete_chat(peer)
             render_chats_list()
+        if is_group(peer):
+            g = group_of(peer)
+            member = bool(g and me() in g["members"])
+            confirm("Покинуть группу?" if member else "Удалить группу?",
+                    (f"Ты выйдешь из «{display_name(peer)}», а история удалится с этого устройства." if member
+                     else "История группы удалится с этого устройства."), go,
+                    yes_text="Покинуть" if member else "Удалить")
+            return
         confirm("Удалить чат?", f"Чат с {display_name(peer)}, вложения и сохранённый ключ собеседника будут "
                                 "удалены с этого устройства.", go, yes_text="Удалить")
 
@@ -2781,11 +3891,16 @@ def main(page: ft.Page):
     # ------------------------------------------------------------ профиль человека (отдельный экран)
 
     def open_profile(nick):
+        if is_group(nick):
+            back = ("chat", state["active_peer"]) if state["screen"] == "chat" and state["active_peer"] else ("chats", None)
+            state["profile_back"] = back
+            render_group_info(nick)
+            return
         if nick != me() and not store.get_contact(nick):
             show_notify("Профиль недоступен", error=True)
             return
         back = ("chat", state["active_peer"]) if state["screen"] == "chat" and state["active_peer"] else ("chats", None)
-        if state["screen"] == "profile":
+        if state["screen"] in ("profile", "group"):
             back = state["profile_back"] or ("chats", None)
         state["profile_back"] = back
         render_profile(nick)
@@ -3004,7 +4119,7 @@ def main(page: ft.Page):
         _file_b64_cached.cache_clear()
         typing_sent.clear()
         typing_until.clear()
-        state.update({"user": None, "identity": None, "auth_mode": "login"})
+        state.update({"user": None, "identity": None, "auth_mode": "login", "deleting": False})
         state["peer_online"].clear()
         state["key_alerts"].clear()
         render_auth_screen()
@@ -3559,6 +4674,14 @@ def main(page: ft.Page):
                 usage_row(ft.Icons.WALLPAPER, "Фоны", wall_size, wall_n, "#8E6CEF"),
                 usage_row(ft.Icons.DATASET_OUTLINED, "База сообщений", db_size, None, "#607D8B"),
             ]),
+            section("Резервная копия", [
+                nav_row(ft.Icons.BACKUP_OUTLINED, "Создать резервную копию",
+                        "Сообщения, вложения, контакты и группы — в один зашифрованный файл",
+                        lambda e: open_backup_export(), "#2FB67C"),
+                nav_row(ft.Icons.RESTORE_ROUNDED, "Восстановить из копии",
+                        "Файл .ccbak — объединится с текущей перепиской", lambda e: open_backup_import(), "#3E8EDE"),
+            ], footer="История хранится только на устройствах. Копия защищена паролем (scrypt + AES-256-GCM) — без "
+                      "него её не прочитать. Перенеси файл на новое устройство и восстанови после входа."),
             section("Очистка", [
                 nav_row(ft.Icons.AUTO_STORIES_OUTLINED, "Очистить кэш историй", "Чужие истории загрузятся снова",
                         lambda e: clear_stories(), "#E05A9C"),
@@ -3622,6 +4745,11 @@ def main(page: ft.Page):
                                              size=14, color=T["text"], font_family="monospace"),
                              padding=ft.padding.symmetric(horizontal=16, vertical=12)),
             ], footer="Сверь его с собеседником (в чате: 🔒), чтобы убедиться, что переписку никто не подменяет."),
+            *([section("Рекомендация", [
+                nav_row(ft.Icons.SHIELD_OUTLINED, "Усилить защиту пароля",
+                        "Аккаунт создан в старой версии: ключи защищены слабее. Смени пароль (можно на тот же) — "
+                        "будет использоваться scrypt", lambda e: open_change_password(), "#E53935"),
+            ])] if needs_kdf_upgrade(state["user"].get("auth")) else []),
             section("Аккаунт", [
                 nav_row(ft.Icons.KEY_OUTLINED, "Сменить пароль", "Старый пароль перестанет подходить",
                         lambda e: open_change_password(), "#F08A24"),
@@ -3661,9 +4789,96 @@ def main(page: ft.Page):
         ]
 
     # ---------------- смена пароля / удаление аккаунта (диалоги открываются с экрана, не поверх диалога)
+    def backup_password_dialog(title, hint, on_ok, confirm_twice):
+        p1 = text_field(label="Пароль копии", password=True, can_reveal_password=True, autofocus=True)
+        p2 = text_field(label="Повтори пароль", password=True, can_reveal_password=True, visible=confirm_twice)
+        err = ft.Text("", size=12, color=T["danger"])
+        ring = ft.ProgressRing(width=18, height=18, stroke_width=2, visible=False)
+        ok_btn = ft.ElevatedButton("Готово", bgcolor=T["accent"], color="white")
+
+        def fail(text):
+            err.value = text
+            ring.visible = False
+            ok_btn.disabled = False
+            safe_update()
+
+        def submit(e=None):
+            pw = p1.value or ""
+            if confirm_twice and len(pw) < MIN_PASSWORD:
+                fail(f"Минимум {MIN_PASSWORD} символов")
+                return
+            if confirm_twice and pw != (p2.value or ""):
+                fail("Пароли не совпадают")
+                return
+            err.value = ""
+            ring.visible, ok_btn.disabled = True, True
+            safe_update()
+            page.run_thread(on_ok, pw, fail)
+
+        ok_btn.on_click = submit
+        (p2 if confirm_twice else p1).on_submit = submit
+        open_dialog(ft.AlertDialog(
+            title=ft.Text(title, weight=ft.FontWeight.BOLD),
+            content=ft.Column([ft.Text(hint, size=12, color=T["muted"]), p1, p2, ft.Row([ring, err], spacing=8)],
+                              tight=True, spacing=10, width=320),
+            actions=[ft.TextButton("Отмена", on_click=lambda e: close_dialog()), ok_btn]))
+
+    def open_backup_export():
+        def go(pw, fail):
+            try:
+                blob = make_backup(pw, me())
+                target = downloads_dir()
+                os.makedirs(target, exist_ok=True)
+                dst = unique_path(target, f"CatChat-{me()}-{datetime.now().strftime('%Y-%m-%d')}.ccbak")
+                with open(dst, "wb") as f:
+                    f.write(blob)
+            except Exception:
+                traceback.print_exc()
+                fail("Не удалось создать копию")
+                return
+            close_dialog()
+            show_notify(f"Копия сохранена ({fmt_size(len(blob))}): {dst}")
+        backup_password_dialog("Резервная копия", "Придумай пароль для файла копии (можно тот же, что от аккаунта). "
+                               "Без него копию не восстановить.", go, True)
+
+    def open_backup_import():
+        def picked(path, name):
+            try:
+                with open(path, "rb") as f:
+                    blob = f.read()
+            except Exception:
+                show_notify("Не удалось прочитать файл", error=True)
+                return
+            if not blob.startswith(BACKUP_MAGIC):
+                show_notify("Это не резервная копия CatChat (.ccbak)", error=True)
+                return
+
+            def go(pw, fail):
+                try:
+                    data, files = read_backup(blob, pw)
+                except InvalidTag:
+                    fail("Неверный пароль копии")
+                    return
+                except Exception:
+                    traceback.print_exc()
+                    fail("Файл копии повреждён")
+                    return
+                if data.get("owner") != me():
+                    fail(f"Это копия другого аккаунта (@{data.get('owner')})")
+                    return
+                added = restore_backup(data, files)
+                close_dialog()
+                show_notify(f"Восстановлено сообщений: {added}")
+                rerender_settings("data")
+            backup_password_dialog("Восстановление", f"Файл: {name}. Введи пароль, который задавал при создании копии.",
+                                   go, False)
+        pick_file(picked, "any")
+
     def open_change_password():
         cur = text_field(label="Текущий пароль", password=True, can_reveal_password=True, autofocus=True)
-        new1 = text_field(label="Новый пароль (минимум 6 символов)", password=True, can_reveal_password=True)
+        new1 = text_field(label=f"Новый пароль (минимум {MIN_PASSWORD} символов)", password=True,
+                          can_reveal_password=True)
+        meter = strength_meter(new1)
         new2 = text_field(label="Повтори новый пароль", password=True, can_reveal_password=True)
         err = ft.Text("", size=12, color=T["danger"])
         ring = ft.ProgressRing(width=18, height=18, stroke_width=2, visible=False)
@@ -3692,8 +4907,11 @@ def main(page: ft.Page):
             show_notify("Пароль изменён")
 
         def submit(e=None):
-            if len(new1.value or "") < 6:
-                fail("Новый пароль должен быть минимум 6 символов")
+            if len((new1.value or "").strip()) < MIN_PASSWORD:
+                fail(f"Новый пароль должен быть минимум {MIN_PASSWORD} символов")
+                return
+            if password_strength(new1.value)[0] < 2:
+                fail("Пароль слишком простой — добавь цифры, заглавные буквы или знаки")
                 return
             if (new1.value or "") != (new2.value or ""):
                 fail("Пароли не совпадают")
@@ -3711,7 +4929,7 @@ def main(page: ft.Page):
             content=ft.Column([
                 ft.Text("Пароль защищает и вход, и ключи шифрования. Восстановить его нельзя — запомни новый.",
                         size=12, color=T["muted"]),
-                cur, new1, new2, ft.Row([ring, err], spacing=8)], tight=True, spacing=10, width=320),
+                cur, new1, meter, new2, ft.Row([ring, err], spacing=8)], tight=True, spacing=10, width=320),
             actions=[ft.TextButton("Отмена", on_click=lambda e: close_dialog()), ok_btn]))
 
     def open_delete_account():
@@ -3732,6 +4950,7 @@ def main(page: ft.Page):
                 fail("Неверный пароль")
                 return
             nick = u["username"]
+            state["deleting"] = True  # не «самовосстанавливать» профиль, который мы сами стираем
             infos = [publish_raw(t_story(nick), b"", retain=True),
                      publish_raw(t_status(nick), b"", retain=True),
                      publish_raw(t_registry(nick), b"", retain=True)]  # пустой retained = профиль удалён
@@ -3966,6 +5185,211 @@ def main(page: ft.Page):
                          expand=True, bgcolor=T["bg"], padding=ft.padding.symmetric(horizontal=12, vertical=14)),
         ], spacing=0, expand=True))
 
+    # ------------------------------------------------------------ группы: экраны
+
+    def member_picker(exclude=()):
+        """Чекбоксы с контактами + поле «добавить по @user». Возвращает (виджет, функция → список ников)."""
+        picked = {}
+        col = ft.Column(spacing=0, scroll=ft.ScrollMode.AUTO)
+        box = ft.Container(content=col, padding=0)
+        empty = ft.Text("Контактов пока нет — добавь людей по @user ниже", size=12, color=T["muted"])
+
+        def resize():
+            box.height = min(240, max(46, 46 * len(picked)))
+            box.visible, empty.visible = bool(picked), not picked
+
+        def add_row(nick, checked=False):
+            if nick in picked or nick in exclude or nick == me():
+                return
+            cb = ft.Checkbox(value=checked, active_color=T["accent"])
+            picked[nick] = cb
+            col.controls.append(ft.Row([cb, make_avatar_widget(nick, avatar_path_of(nick), radius=16),
+                                        ft.Column([ft.Text(display_name(nick), color=T["text"], size=14, max_lines=1),
+                                                   ft.Text("@" + nick, color=T["muted"], size=11)],
+                                                  spacing=0, tight=True, expand=True)], spacing=8))
+
+        for c in sorted(store.contacts(), key=lambda c: display_name(c["nick"]).lower()):
+            add_row(c["nick"])
+        nick_field = text_field(label="Добавить по @user", prefix_text="@", height=48, text_size=14,
+                                content_padding=ft.padding.symmetric(horizontal=12, vertical=8), expand=True)
+        status = ft.Text("", size=12, color=T["danger"])
+
+        def add_by_nick(e):
+            target = (nick_field.value or "").strip().lstrip("@").lower()
+            if not valid_nick(target) or target == me():
+                status.value = "Неверный @user"
+                safe_update()
+                return
+            status.value, status.color = "Ищем…", T["link"]
+            safe_update()
+
+            def work():
+                c = get_peer_keys(target)
+                if not isinstance(c, dict):
+                    status.value, status.color = ("Нет связи с сервером" if c == "ERROR"
+                                                  else f"@{target} не найден"), T["danger"]
+                elif target in exclude:
+                    status.value, status.color = "Уже в группе", T["danger"]
+                else:
+                    if target in picked:
+                        picked[target].value = True
+                    else:
+                        add_row(target, True)
+                        resize()
+                    status.value, status.color = f"Добавлен @{target}", T["online"]
+                    nick_field.value = ""
+                safe_update()
+            page.run_thread(work)
+
+        nick_field.on_submit = add_by_nick
+        resize()
+        widget = ft.Column([
+            box, empty,
+            ft.Row([nick_field, icon_btn(ft.Icons.PERSON_ADD_ALT_1, add_by_nick, "Добавить", color=T["accent"])],
+                   spacing=4),
+            status,
+        ], tight=True, spacing=6)
+        return widget, lambda: [n for n, cb in picked.items() if cb.value]
+
+    def open_create_group(e=None):
+        close_dialog()
+        name_field = text_field(label="Название группы", max_length=GROUP_NAME_MAX, autofocus=True)
+        picker, get_members = member_picker()
+        err = ft.Text("", size=12, color=T["danger"])
+
+        def create(e):
+            name = (name_field.value or "").strip()
+            members = get_members()
+            if not name:
+                err.value = "Введи название"
+            elif not members:
+                err.value = "Выбери хотя бы одного участника"
+            elif len(members) + 1 > GROUP_MAX:
+                err.value = f"Максимум {GROUP_MAX} участников"
+            else:
+                close_dialog()
+                peer = create_group(name, members)
+                render_chat_room(peer)
+                return
+            safe_update()
+
+        open_dialog(ft.AlertDialog(
+            title=ft.Text("Новая группа", weight=ft.FontWeight.BOLD),
+            content=ft.Column([name_field, ft.Text("Участники", size=13, color=T["muted"]), picker, err],
+                              tight=True, width=340, spacing=8, scroll=ft.ScrollMode.AUTO),
+            actions=[ft.TextButton("Отмена", on_click=lambda e: close_dialog()),
+                     ft.ElevatedButton("Создать", bgcolor=T["accent"], color="white", on_click=create)]))
+
+    def open_group_add(peer):
+        g = group_of(peer)
+        if not g:
+            return
+        picker, get_members = member_picker(exclude=set(g["members"]))
+
+        def add(e):
+            members = get_members()
+            if members:
+                if len(g["members"]) + len(members) > GROUP_MAX:
+                    show_notify(f"Максимум {GROUP_MAX} участников", error=True)
+                    return
+                group_update(peer, add=members)
+            close_dialog()
+            render_group_info(peer)
+
+        open_dialog(ft.AlertDialog(
+            title=ft.Text("Добавить участников", weight=ft.FontWeight.BOLD),
+            content=ft.Column([picker], tight=True, width=340, scroll=ft.ScrollMode.AUTO),
+            actions=[ft.TextButton("Отмена", on_click=lambda e: close_dialog()),
+                     ft.ElevatedButton("Добавить", bgcolor=T["accent"], color="white", on_click=add)]))
+
+    def open_group_rename(peer):
+        g = group_of(peer)
+        field = text_field(label="Название", value=g["name"] if g else "", max_length=GROUP_NAME_MAX, autofocus=True)
+
+        def save(e):
+            name = (field.value or "").strip()
+            close_dialog()
+            if name and g and name != g["name"]:
+                group_update(peer, name=name)
+            render_group_info(peer)
+
+        field.on_submit = save
+        open_dialog(ft.AlertDialog(
+            title=ft.Text("Название группы", weight=ft.FontWeight.BOLD), content=ft.Container(field, width=320),
+            actions=[ft.TextButton("Отмена", on_click=lambda e: close_dialog()),
+                     ft.ElevatedButton("Сохранить", bgcolor=T["accent"], color="white", on_click=save)]))
+
+    @locked
+    def render_group_info(peer):
+        close_layer(update=False)
+        g = group_of(peer)
+        if not g:
+            render_chats_list()
+            return
+        state["screen"] = "group"
+        state["profile_nick"] = peer
+        page.clean()
+        page.floating_action_button = None
+        owner = g["owner"] == me()
+        member = me() in g["members"]
+
+        def member_row(nick):
+            tags = []
+            if nick == g["owner"]:
+                tags.append(ft.Container(content=ft.Text("владелец", size=11, color=T["accent"]),
+                                         border=ft.border.all(1, T["accent"]), border_radius=8,
+                                         padding=ft.padding.symmetric(horizontal=6, vertical=1)))
+            if owner and nick != me():
+                tags.append(icon_btn(ft.Icons.PERSON_REMOVE_OUTLINED,
+                                     lambda e, n=nick: confirm("Удалить из группы?",
+                                                               f"{display_name(n)} больше не будет получать сообщения "
+                                                               "этой группы.",
+                                                               lambda: (group_update(peer, remove=[n]),
+                                                                        render_group_info(peer)),
+                                                               yes_text="Удалить"),
+                                     "Удалить из группы", color=T["danger"], size=20))
+            online = state["peer_online"].get(nick) if nick != me() else True
+            return ft.Container(
+                content=ft.Row([make_avatar_widget(nick, avatar_path_of(nick), radius=20, online=bool(online)),
+                                ft.Column([ft.Text(display_name(nick) + (" (ты)" if nick == me() else ""),
+                                                   color=T["text"], size=15, weight=ft.FontWeight.W_500),
+                                           ft.Text("@" + nick, color=T["muted"], size=12)],
+                                          spacing=0, expand=True, tight=True),
+                                *tags], spacing=12),
+                padding=ft.padding.symmetric(horizontal=12, vertical=8), border_radius=12, ink=True,
+                on_click=(lambda e, n=nick: open_profile(n)) if nick != me() else None)
+
+        members = sorted(g["members"], key=lambda n: (n != me(), n != g["owner"], display_name(n).lower()))
+        actions = []
+        if owner and member:
+            actions += [nav_row(ft.Icons.PERSON_ADD_ALT_1, "Добавить участников", None,
+                                lambda e: open_group_add(peer), T["accent"]),
+                        nav_row(ft.Icons.EDIT_OUTLINED, "Изменить название", None,
+                                lambda e: open_group_rename(peer), "#8E6CEF")]
+        actions += [nav_row(ft.Icons.CHAT_OUTLINED, "Открыть чат", None, lambda e: render_chat_room(peer), "#2FB67C"),
+                    nav_row(ft.Icons.CLEANING_SERVICES_OUTLINED, "Очистить историю", None,
+                            lambda e: ask_clear_history(peer), "#607D8B"),
+                    nav_row(ft.Icons.LOGOUT, "Покинуть группу" if member else "Удалить группу", None,
+                            lambda e: ask_delete_chat(peer), T["danger"])]
+        body = ft.Column([
+            ft.Container(content=ft.Column([
+                make_avatar_widget(peer, None, radius=48),
+                ft.Text(g["name"], size=22, weight=ft.FontWeight.BOLD, color=T["text"], text_align=ft.TextAlign.CENTER),
+                ft.Text(f"Группа · участников: {len(g['members'])}" if member else "Ты больше не участник",
+                        size=13, color=T["muted"]),
+                ft.Text("Каждое сообщение шифруется отдельно для каждого участника", size=11, color=T["faint"],
+                        text_align=ft.TextAlign.CENTER),
+            ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=6), padding=18, bgcolor=T["card"],
+                border_radius=18),
+            section("Действия", actions),
+            section(f"Участники ({len(members)})", [member_row(n) for n in members]),
+        ], spacing=14)
+        page.add(ft.Column([
+            screen_header("О группе", profile_go_back),
+            ft.Container(content=ft.Column([centered(body)], scroll=ft.ScrollMode.AUTO, expand=True),
+                         expand=True, bgcolor=T["bg"], padding=ft.padding.symmetric(horizontal=12, vertical=14)),
+        ], spacing=0, expand=True))
+
     # ------------------------------------------------------------ поиск
 
     def open_search_dialog(e=None):
@@ -4023,7 +5447,8 @@ def main(page: ft.Page):
             content=ft.Column([
                 ft.Text("Введи @user друга — его можно скопировать в профиле.", size=12, color=T["muted"]),
                 search_field, ft.Row([ring, status_lbl], spacing=8)], tight=True, width=320, spacing=10),
-            actions=[ft.TextButton("Отмена", on_click=lambda e: close_dialog()), find_btn]))
+            actions=[ft.TextButton("Новая группа", icon=ft.Icons.GROUP_ADD_OUTLINED, on_click=open_create_group),
+                     ft.TextButton("Отмена", on_click=lambda e: close_dialog()), find_btn]))
 
     # ------------------------------------------------------------ список чатов
 
@@ -4034,6 +5459,8 @@ def main(page: ft.Page):
         state["active_peer"] = None
         chat_view["list"] = None
         chat_view["status"] = None
+        chat_view["set_mode"] = None
+        stop_voice()
         page.clean()
 
         net_dot = ft.Container(width=8, height=8, border_radius=4, bgcolor=T["danger"])
@@ -4135,11 +5562,15 @@ def main(page: ft.Page):
 
         def chat_item(ts, peer, last):
             preview = "Чат создан — напиши первым" if last is None else msg_preview(last)
+            if last and is_group(peer) and last["sender"] not in ("~", me_nick):
+                preview = f"{display_name(last['sender'])}: {preview}"
+            elif last and is_group(peer) and last["sender"] == me_nick:
+                preview = f"Ты: {preview}"
             n = unread.get(peer, 0)
             meta_row = [ft.Text(fmt_list_time(ts) if last else "", size=12,
                                 color=T["accent"] if n else T["muted"])]
             preview_row = []
-            if last and last["sender"] == me_nick:
+            if last and last["sender"] == me_nick and not is_group(peer):
                 icon_name, color = tick_style(last.get("status", ST_SENT))
                 if color != "#4FC3F7" and color != T["accent"]:
                     color = T["muted"]
@@ -4161,7 +5592,8 @@ def main(page: ft.Page):
             item = ft.Container(
                 content=ft.Row([
                     ft.Container(content=make_avatar_widget(peer, avatar_of(peer), radius=26,
-                                                            online=state["peer_online"].get(peer, False)),
+                                                            online=None if is_group(peer) else
+                                                            state["peer_online"].get(peer, False)),
                                  on_click=lambda e, p=peer: open_profile(p), border_radius=28,
                                  tooltip="Профиль"),
                     ft.Column([
@@ -4214,6 +5646,7 @@ def main(page: ft.Page):
         page.add(ft.Column([header, search_box, stories_bar, wallpaper_wrap(chats_col, for_list=True)],
                            spacing=0, expand=True))
         update_net_indicator()
+        update_title()
 
     # ------------------------------------------------------------ вход / регистрация
 
@@ -4230,8 +5663,9 @@ def main(page: ft.Page):
         name_field = text_field(label="Твой ник (как тебя будут видеть)", prefix_icon=ft.Icons.PERSON_OUTLINE,
                                 visible=is_reg)
         nick_field = text_field(label="@user (латиница и цифры)", prefix_icon=ft.Icons.ALTERNATE_EMAIL)
-        pass_field = text_field(label="Пароль (минимум 6 символов)", prefix_icon=ft.Icons.LOCK_OUTLINE,
-                                password=True, can_reveal_password=True)
+        pass_field = text_field(label=f"Пароль (минимум {MIN_PASSWORD} символов)" if is_reg else "Пароль",
+                                prefix_icon=ft.Icons.LOCK_OUTLINE, password=True, can_reveal_password=True)
+        pass_meter = strength_meter(pass_field) if is_reg else ft.Container()
         err_text = ft.Text("", color=T["danger"], size=13, text_align=ft.TextAlign.CENTER)
         terms_cb = ft.Checkbox(value=False, active_color=T["accent"])
         terms_row = ft.Row([
@@ -4324,6 +5758,14 @@ def main(page: ft.Page):
                              "avatar_path": avatar, "bio": str(existing.get("bio") or "")[:BIO_MAX],
                              "terms_version": (existing.get("terms") or {}).get("v"),
                              "terms_accepted_at": (existing.get("terms") or {}).get("ts")}
+            if needs_kdf_upgrade(existing.get("auth")) or needs_kdf_upgrade(existing.get("key_blob")):
+                # старый аккаунт (PBKDF2) — тихо переводим на scrypt, пока пароль у нас в руках
+                u = state["user"]
+                old = (u["auth"], u["key_blob"])
+                u["auth"] = make_password_record(pwd)
+                u["key_blob"] = wrap_identity(identity, pwd, nick)
+                if not publish_profile():
+                    u["auth"], u["key_blob"] = old
             finish_login()
 
         def submit_auth(e):
@@ -4333,8 +5775,14 @@ def main(page: ft.Page):
             if not valid_nick(nick):
                 fail("@user — минимум 3 латинские буквы или цифры!")
                 return
+            if is_reg and len(pwd) < MIN_PASSWORD:
+                fail(f"Пароль должен быть минимум {MIN_PASSWORD} символов!")
+                return
+            if is_reg and password_strength(pwd)[0] < 2:
+                fail("Пароль слишком простой — добавь цифры, заглавные буквы или знаки")
+                return
             if len(pwd) < 6:
-                fail("Пароль должен быть минимум 6 символов!")
+                fail("Неверный @user или пароль!")
                 return
             if is_reg and not name:
                 fail("Введи свой ник!")
@@ -4361,7 +5809,7 @@ def main(page: ft.Page):
             content=ft.Column([
                 ft.Container(content=ft.Row([seg("Регистрация", "register"), seg("Вход", "login")], spacing=4),
                              bgcolor=T["input"], border_radius=14, padding=4),
-                name_field, nick_field, pass_field, terms_row, err_text,
+                name_field, nick_field, pass_field, pass_meter, terms_row, err_text,
                 ft.Row([ring], alignment=ft.MainAxisAlignment.CENTER, visible=True),
                 action_btn,
             ], spacing=12, horizontal_alignment=ft.CrossAxisAlignment.STRETCH),
@@ -4399,9 +5847,11 @@ def main(page: ft.Page):
         if dialogs:
             return  # диалог закрывается сам
         scr = state["screen"]
-        if scr == "chat":
+        if scr == "chat" and chat_view.get("mode") and chat_view.get("set_mode"):
+            chat_view["set_mode"](None)  # Esc сначала отменяет ответ/правку
+        elif scr == "chat":
             render_chats_list()
-        elif scr == "profile":
+        elif scr in ("profile", "group"):
             profile_go_back()
         elif scr == "appearance":
             render_settings_screen()
