@@ -57,7 +57,7 @@ try:
     import flet_audio as fta
 except Exception:
     fta = None
-APP_VERSION = "0.7.1"
+APP_VERSION = "0.7.2"
 
 #EMQX Cloud
 MQTT_HOST = os.getenv("CATCHAT_MQTT_HOST", "eebdf7ae.ala.asia-southeast1.emqxsl.com")
@@ -365,6 +365,21 @@ def logo_b64(side=256):
             buf = io.BytesIO()
             im.save(buf, "PNG", optimize=True)
             return base64.b64encode(buf.getvalue()).decode("ascii")
+    except Exception:
+        return None
+
+
+@lru_cache(maxsize=8)
+def logo_file(side=128):
+    """Уменьшенная копия логотипа в кэше — на телефоне/ПК картинка берётся с диска, а не гоняется в base64."""
+    try:
+        dst = os.path.join(CACHE_DIR, f"logo_{side}.png")
+        if not os.path.exists(dst) or os.path.getmtime(dst) < os.path.getmtime(ICON_PATH):
+            with Image.open(ICON_PATH) as im:
+                im = im.convert("RGB")
+                im.thumbnail((side, side), Image.LANCZOS)
+                im.save(dst, "PNG", optimize=True)
+        return dst
     except Exception:
         return None
 
@@ -854,10 +869,13 @@ class Store:
     def delete_message(self, msg_id):
         self.run("DELETE FROM messages WHERE id=?", (msg_id,))
 
-    def messages(self, peer, limit=300):
-        return [self._decode(m) for m in
-                self.all("SELECT * FROM (SELECT * FROM messages WHERE peer=? ORDER BY ts DESC LIMIT ?) ORDER BY ts",
-                         (peer, limit))]
+    def messages(self, peer, limit=300, before=None):
+        """Последние limit сообщений чата (по возрастанию времени); before — только старше этого ts."""
+        if before is None:
+            sql, args = "SELECT * FROM messages WHERE peer=? ORDER BY ts DESC LIMIT ?", (peer, limit)
+        else:
+            sql, args = "SELECT * FROM messages WHERE peer=? AND ts<? ORDER BY ts DESC LIMIT ?", (peer, before, limit)
+        return [self._decode(m) for m in self.all(f"SELECT * FROM ({sql}) ORDER BY ts", args)]
 
     def last_message(self, peer):
         return self._decode(self.one("SELECT * FROM messages WHERE peer=? ORDER BY ts DESC LIMIT 1", (peer,)))
@@ -1404,14 +1422,21 @@ def main(page: ft.Page):
         def run():
             list_timer["t"] = None
             with render_lock:
-                if state["screen"] == "chats":
-                    render_chats_list()
-                elif state["screen"] == "chat" and is_wide() and layout["left"] is not None:
-                    try:  # ПК, широкое окно: обновляем только левую колонку, чат справа не трогаем
-                        layout["left"].content = build_chats_pane()
+                on_list = state["screen"] == "chats"
+                in_side = state["screen"] == "chat" and is_wide() and layout["left"] is not None
+                if not (on_list or in_side):
+                    return
+                fn = ui.get("chats_refresh")
+                try:
+                    if fn:  # обновляем только содержимое списка (и колонку слева на ПК), экран не пересобираем
+                        fn()
                         safe_update()
-                    except Exception:
-                        traceback.print_exc()
+                    elif on_list:
+                        render_chats_list()
+                except Exception:
+                    traceback.print_exc()
+                    if on_list:
+                        render_chats_list()
         t = list_timer["t"]
         if t is not None:
             t.cancel()
@@ -1426,7 +1451,10 @@ def main(page: ft.Page):
     WIDE_MIN = 860
 
     def is_wide():
-        return not is_mobile and (page.width or 0) >= WIDE_MIN
+        w, h = page.width or 0, page.height or 0
+        if is_mobile:  # планшет / складной телефон: две панели, но не на телефоне в альбомной ориентации
+            return w >= 900 and h >= 560
+        return w >= WIDE_MIN
 
     def left_width():
         return int(min(440, max(320, (page.width or 1000) * 0.3)))
@@ -1596,12 +1624,15 @@ def main(page: ft.Page):
     def app_logo(size=96, shadow=False):
         """Логотип из icon.png; если файла нет — запасной вариант с котиком."""
         radius = int(size * 0.24)
-        b64 = logo_b64(256 if size > 64 else 128)
+        side = 256 if size > 64 else 128
+        path = None if page.web else logo_file(side)
+        src = {"src": path} if path else ({"src_base64": logo_b64(side)} if logo_b64(side) else None)
         acc = T["accent"]
         sh = ft.BoxShadow(blur_radius=24, color=ft.Colors.with_opacity(0.45, acc), offset=ft.Offset(0, 8)) \
             if shadow else None
-        if b64:
-            return ft.Container(content=ft.Image(src_base64=b64, width=size, height=size, fit=ft.ImageFit.COVER),
+        if src:
+            return ft.Container(content=ft.Image(**src, width=size, height=size, fit=ft.ImageFit.COVER,
+                                                 gapless_playback=True),
                                 width=size, height=size, border_radius=radius, shadow=sh,
                                 clip_behavior=ft.ClipBehavior.ANTI_ALIAS)
         return ft.Container(content=ft.Text("🐱", size=int(size * 0.48)), width=size, height=size,
@@ -2913,8 +2944,60 @@ def main(page: ft.Page):
         chat_view.setdefault("bubbles", {})[m["id"]] = wrap
         return wrap
 
+    # ------------------------------------------------------------ история чата порциями
+    # Раньше при открытии чата строились сразу 300 пузырей — на телефоне это заметная пауза.
+    # Теперь сначала HISTORY_PAGE последних, остальное — кнопкой «Показать ранние сообщения».
+    HISTORY_PAGE = 40
+
+    def older_button():
+        return ft.Container(
+            content=ft.Container(
+                content=ft.Row([ft.Icon(ft.Icons.HISTORY_ROUNDED, size=16, color="white"),
+                                ft.Text("Показать ранние сообщения", size=13, color="white")],
+                               spacing=6, tight=True),
+                bgcolor=ft.Colors.with_opacity(0.35, "black"), border_radius=14, ink=True,
+                padding=ft.padding.symmetric(horizontal=14, vertical=7), on_click=lambda e: load_older()),
+            alignment=ft.alignment.center, data="older", padding=ft.padding.only(bottom=4))
+
+    @locked
+    def load_older(count=HISTORY_PAGE, update=True):
+        """Подгрузить более ранние сообщения в начало открытого чата. True — если что-то добавилось."""
+        lst, peer = chat_view.get("list"), chat_view.get("peer")
+        if lst is None or state["screen"] != "chat" or chat_view.get("oldest_ts") is None:
+            return False
+        older = store.messages(peer, count, before=chat_view["oldest_ts"])
+        if lst.controls and getattr(lst.controls[0], "data", None) == "older":
+            lst.controls.pop(0)
+        if not older:
+            if update:
+                safe_update()
+            return False
+        head, last_day = [], None
+        for m in older:
+            d = day_key(m["ts"])
+            if d != last_day:
+                head.append(date_chip(m["ts"]))
+                last_day = d
+            head.append(build_bubble(m))
+        if last_day == chat_view.get("first_day") and lst.controls:
+            lst.controls.pop(0)  # дата уже есть у подгруженной части — не дублируем
+        if len(older) >= count:
+            head.insert(0, older_button())
+        lst.controls[0:0] = head
+        chat_view["oldest_ts"] = older[0]["ts"]
+        chat_view["first_day"] = day_key(older[0]["ts"])
+        lst.auto_scroll = False  # иначе список прыгнет в самый низ
+        if update:
+            safe_update()
+        return True
+
     def scroll_to_message(msg_id):
         lst = chat_view.get("list")
+        if lst is not None and msg_id and msg_id not in chat_view.get("bubbles", {}) and store.has_message(msg_id):
+            for _ in range(50):  # цитата на старое сообщение — догружаем историю, пока не найдём
+                if msg_id in chat_view.get("bubbles", {}) or not load_older(update=False):
+                    break
+            safe_update()
         if lst is None or not msg_id or msg_id not in chat_view.get("bubbles", {}):
             show_notify("Сообщение не найдено (возможно, удалено)")
             return
@@ -3146,6 +3229,11 @@ def main(page: ft.Page):
                 chat_view["last_day"] = d
             lst.controls.append(build_bubble(msg))
             safe_update()
+            if not lst.auto_scroll:
+                try:
+                    lst.scroll_to(offset=-1, duration=250)
+                except Exception:
+                    pass
         if is_wide():
             refresh_chats_list()  # превью последнего сообщения в левой колонке
 
@@ -3254,13 +3342,17 @@ def main(page: ft.Page):
                           "voice_ui": {}, "mode": None, "mode_msg": None})
         grp = group_of(peer_nick)
         can_send = peer_recipients(peer_nick) is not None
-        msgs = store.messages(peer_nick)
+        msgs = store.messages(peer_nick, HISTORY_PAGE)
         for m in msgs:
             d = day_key(m["ts"])
             if d != chat_view["last_day"]:
                 chat_list.controls.append(date_chip(m["ts"]))
                 chat_view["last_day"] = d
             chat_list.controls.append(build_bubble(m))
+        chat_view["oldest_ts"] = msgs[0]["ts"] if msgs else None
+        chat_view["first_day"] = day_key(msgs[0]["ts"]) if msgs else None
+        if len(msgs) >= HISTORY_PAGE:
+            chat_list.controls.insert(0, older_button())
         if not msgs:
             chat_list.controls.append(ft.Container(
                 content=ft.Column([
@@ -5579,17 +5671,24 @@ def main(page: ft.Page):
     def build_chats_pane():
         """Колонка со списком чатов (шапка, поиск, истории, чаты). На ПК — левая часть окна."""
         wide = is_wide()
-        compact = not is_mobile
+        compact = not is_mobile  # ПК: плотные строки как в Telegram Desktop; телефон: чуть крупнее под палец
+        # размеры строки списка: (радиус аватарки, имя, превью, отступ по вертикали, расстояние между строками)
+        av_r, name_fs, prev_fs, pad_v, row_gap = (24, 15, 13, 6, 1) if compact else (25, 16, 14, 7, 0)
         active = state["active_peer"] if state["screen"] == "chat" else None
         net_dot = ft.Container(width=8, height=8, border_radius=4, bgcolor=T["danger"])
         net_label = ft.Text("", size=12, color=T["muted"])
         ui["net_dot"], ui["net_label"] = net_dot, net_label
 
-        for old_story in store.expired_stories():
-            cache_remove(old_story.get("media_path"))
-            store.delete_story(old_story["author"])
+        contacts = {}
 
-        contacts = {c["nick"]: c for c in store.contacts()}
+        def reload_contacts():
+            for old_story in store.expired_stories():
+                cache_remove(old_story.get("media_path"))
+                store.delete_story(old_story["author"])
+            contacts.clear()
+            contacts.update({c["nick"]: c for c in store.contacts()})
+
+        reload_contacts()
 
         def avatar_of(nick):
             if nick == me():
@@ -5634,46 +5733,59 @@ def main(page: ft.Page):
 
         # ---- истории
         stories_row = ft.Row(scroll=ft.ScrollMode.AUTO, spacing=14)
-        my_story = store.get_story(me_nick)
-        stories_row.controls.append(ft.Container(
-            content=ft.Column([
-                ft.Stack([
-                    ft.Container(content=make_avatar_widget(me_nick, avatar_of(me_nick), radius=24),
-                                 padding=2, border_radius=28,
-                                 border=ft.border.all(2, T["accent"]) if my_story else None),
-                    ft.Container(content=ft.Icon(ft.Icons.ADD, color="white", size=14), width=20, height=20,
-                                 border_radius=10, bgcolor=T["accent"], alignment=ft.alignment.center,
-                                 border=ft.border.all(2, T["panel"]), right=0, bottom=0),
-                ], width=56, height=56),
-                ft.Text("Моя история", size=11, color=T["muted"], width=66, text_align=ft.TextAlign.CENTER,
-                        max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
-            ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=3, tight=True),
-            on_click=lambda e: view_story(my_story) if my_story else open_create_story(),
-            on_long_press=lambda e: open_create_story(), tooltip="Нажми — посмотреть/создать, долго — новая"))
-        for s in store.fresh_stories():
-            if s["author"] == me_nick:
-                continue
+
+        def fill_stories():
+            stories_row.controls = []
+            my_story = store.get_story(me_nick)
+            add_story_items(my_story)
+
+        def add_story_items(my_story):
             stories_row.controls.append(ft.Container(
                 content=ft.Column([
-                    ft.Container(content=make_avatar_widget(s["author"], avatar_of(s["author"]), radius=24),
-                                 padding=2, border_radius=30,
-                                 border=ft.border.all(2.5, T["accent"])),
-                    ft.Text(display_name(s["author"]), size=11, color=T["text"], width=66, max_lines=1,
-                            overflow=ft.TextOverflow.ELLIPSIS, text_align=ft.TextAlign.CENTER),
+                    ft.Stack([
+                        ft.Container(content=make_avatar_widget(me_nick, avatar_of(me_nick), radius=24),
+                                     padding=2, border_radius=28,
+                                     border=ft.border.all(2, T["accent"]) if my_story else None),
+                        ft.Container(content=ft.Icon(ft.Icons.ADD, color="white", size=14), width=20, height=20,
+                                     border_radius=10, bgcolor=T["accent"], alignment=ft.alignment.center,
+                                     border=ft.border.all(2, T["panel"]), right=0, bottom=0),
+                    ], width=56, height=56),
+                    ft.Text("Моя история", size=11, color=T["muted"], width=66, text_align=ft.TextAlign.CENTER,
+                            max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
                 ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=3, tight=True),
-                on_click=lambda e, sd=s: view_story(sd)))
+                on_click=lambda e: view_story(my_story) if my_story else open_create_story(),
+                on_long_press=lambda e: open_create_story(), tooltip="Нажми — посмотреть/создать, долго — новая"))
+            for s in store.fresh_stories():
+                if s["author"] == me_nick:
+                    continue
+                stories_row.controls.append(ft.Container(
+                    content=ft.Column([
+                        ft.Container(content=make_avatar_widget(s["author"], avatar_of(s["author"]), radius=24),
+                                     padding=2, border_radius=30,
+                                     border=ft.border.all(2.5, T["accent"])),
+                        ft.Text(display_name(s["author"]), size=11, color=T["text"], width=66, max_lines=1,
+                                overflow=ft.TextOverflow.ELLIPSIS, text_align=ft.TextAlign.CENTER),
+                    ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=3, tight=True),
+                    on_click=lambda e, sd=s: view_story(sd)))
+        fill_stories()
         stories_bar = ft.Container(content=stories_row, bgcolor=T["panel"],
                                    padding=ft.padding.only(left=14, right=14, top=4, bottom=10))
 
         # ---- чаты
-        chats_col = ft.ListView(expand=True, spacing=1 if compact else 4,
-                                padding=ft.padding.symmetric(horizontal=6 if compact else 8, vertical=6))
-        unread = store.unread_counts(me_nick)
+        chats_col = ft.ListView(expand=True, spacing=row_gap, padding=ft.padding.symmetric(horizontal=6, vertical=4))
+        unread = {}
         items = []
-        for row in store.all("SELECT peer, created FROM chats"):
-            last = store.last_message(row["peer"])
-            items.append((last["ts"] if last else row["created"], row["peer"], last))
-        items.sort(key=lambda x: x[0], reverse=True)
+
+        def reload_items():
+            unread.clear()
+            unread.update(store.unread_counts(me_nick))
+            items.clear()
+            for row in store.all("SELECT peer, created FROM chats"):
+                last = store.last_message(row["peer"])
+                items.append((last["ts"] if last else row["created"], row["peer"], last))
+            items.sort(key=lambda x: x[0], reverse=True)
+
+        reload_items()
 
         sel_bg = ft.Colors.with_opacity(0.22, T["accent"])
 
@@ -5704,7 +5816,7 @@ def main(page: ft.Page):
                 preview, pcolor = "печатает…", T["link"]
             else:
                 pcolor = T["muted"]
-            preview_row.append(ft.Text(preview, size=13 if compact else 14, color=pcolor, max_lines=1,
+            preview_row.append(ft.Text(preview, size=prev_fs, color=pcolor, max_lines=1,
                                        overflow=ft.TextOverflow.ELLIPSIS, expand=True))
             if n:
                 preview_row.append(ft.Container(content=ft.Text(str(n) if n < 100 else "99+", size=11, color="white",
@@ -5717,21 +5829,20 @@ def main(page: ft.Page):
             selected = peer == active
             item = ft.Container(
                 content=ft.Row([
-                    ft.Container(content=make_avatar_widget(peer, avatar_of(peer), radius=24 if compact else 26,
+                    ft.Container(content=make_avatar_widget(peer, avatar_of(peer), radius=av_r,
                                                             online=None if is_group(peer) else
                                                             state["peer_online"].get(peer, False)),
                                  on_click=lambda e, p=peer: open_profile(p), border_radius=28,
                                  tooltip="Профиль"),
                     ft.Column([
-                        ft.Row([ft.Text(display_name(peer), weight=ft.FontWeight.BOLD, size=15 if compact else 16,
+                        ft.Row([ft.Text(display_name(peer), weight=ft.FontWeight.BOLD, size=name_fs,
                                         expand=True, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS, color=T["text"]),
                                 *meta_row], spacing=6),
                         ft.Row(preview_row, spacing=4),
-                    ], expand=True, spacing=2 if compact else 3),
+                    ], expand=True, spacing=2),
                 ], spacing=10 if compact else 12),
-                padding=ft.padding.symmetric(horizontal=8, vertical=6) if compact else
-                ft.padding.symmetric(horizontal=10, vertical=10),
-                border_radius=12 if compact else 16, data="sel" if selected else None,
+                padding=ft.padding.symmetric(horizontal=8, vertical=pad_v),
+                border_radius=12, data="sel" if selected else None,
                 bgcolor=sel_bg if selected else (ft.Colors.with_opacity(0.82, T["card"]) if on_wall else None),
                 on_click=lambda e, p=peer: render_chat_room(p),
                 on_long_press=lambda e, p=peer: ask_delete_chat(p),
@@ -5767,6 +5878,15 @@ def main(page: ft.Page):
 
         search_field.on_change = on_filter
         fill_list()
+
+        def refresh_in_place():
+            """Обновить список, не пересобирая экран: на телефоне это в разы дешевле, чем page.clean()+add."""
+            reload_contacts()
+            fill_stories()
+            reload_items()
+            fill_list()
+
+        ui["chats_refresh"] = refresh_in_place
 
         col = ft.Column([header, search_box, stories_bar, wallpaper_wrap(chats_col, for_list=True)],
                         spacing=0, expand=True)
