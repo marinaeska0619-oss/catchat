@@ -1,11 +1,13 @@
 [project]
 name = "catchat"
-version = "0.6.0"
+version = "0.7.0"
 description = "CatChat — защищённый MQTT-мессенджер"
 requires-python = ">=3.10,<3.14"
 dependencies = [
     "flet==0.28.3",
     "flet-video==0.1.1",
+    "flet-audio==0.1.0",
+    "flet-audio-recorder==0.1.0",
     "paho-mqtt==2.1.0",
     "cryptography==43.0.1",
     "pillow==11.1.0",
@@ -17,11 +19,19 @@ dependencies = [
 org = "com.telephone.catchat"
 product = "CatChat"
 company = "Telephone"
+permissions = ["microphone"]  # голосовые: Android RECORD_AUDIO, iOS/macOS — доступ к микрофону
 
 [tool.flet.android.permission]
 "android.permission.INTERNET" = true
 "android.permission.ACCESS_NETWORK_STATE" = true
 "android.permission.POST_NOTIFICATIONS" = true
+"android.permission.RECORD_AUDIO" = true
+
+[tool.flet.ios.info]
+NSMicrophoneUsageDescription = "CatChat использует микрофон для записи голосовых сообщений."
+
+[tool.flet.macos.info]
+NSMicrophoneUsageDescription = "CatChat использует микрофон для записи голосовых сообщений."
 
 [tool.flet.app]
-exclude = ["build", "dist", ".venv", ".git", "__pycache__", "installer.iss", "build_all.ps1"]
+exclude = ["build", "dist", ".venv", ".git", ".github", "__pycache__", "installer.iss", "build_all.ps1"]
