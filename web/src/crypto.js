@@ -219,8 +219,8 @@ async function msgKey(priv, pub, eph, recipient) {
     ),
   );
 }
-export async function encrypt(ident, from, to, pub, type, plain, mid = id()) {
-  const env = { v: 3, id: mid, from, to, type, ts: now() };
+export async function encrypt(ident, from, to, pub, type, plain, mid = id(), sentAt = now()) {
+  const env = { v: 3, id: mid, from, to, type, ts: sentAt };
   const ephemeral = random(32);
   const eph = x25519.getPublicKey(ephemeral);
   const recipient = un64(pub),

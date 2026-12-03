@@ -307,6 +307,7 @@ export class MqttTransport {
           );
         if (old && !canApplyProfile(old, profile)) {
           lookup?.resolve(old);
+          if(this.nick===nick && profile.personal)this.queue.push({id:++this.sequence,topic,body:C.b64(payload)});
           return;
         }
         this.profiles.set(nick, profile);

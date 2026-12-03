@@ -134,6 +134,8 @@ async function appendLicenses(name, parent = here) {
     await appendLicenses(dependency, folder);
 }
 await appendLicenses("mqtt");
+await appendLicenses("qrcode");
+await appendLicenses("jsqr");
 await writeFile(path.join(output, "static/THIRD_PARTY_LICENSES.txt"), licenses);
 const workerTemplate = await readFile(
   path.join(here, "sw-template.js"),
@@ -150,7 +152,7 @@ const buildID = createHash("sha256")
   .update(await readFile(path.join(here, "static/pwa-512.png")))
   .digest("hex")
   .slice(0, 24);
-const version = { build: buildID, version: "1.0.0-web.1" };
+const version = { build: buildID, version: "1.0.0-web.2" };
 await writeFile(path.join(output, "version.json"), JSON.stringify(version));
 await writeFile(
   path.join(output, "build-info.js"),

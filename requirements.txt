@@ -7,3 +7,5 @@ paho-mqtt==2.1.0
 cryptography==43.0.1
 pillow==11.1.0
 certifi==2024.8.30
+
+qrcode==7.4.2

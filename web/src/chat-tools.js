@@ -52,7 +52,7 @@ export function mountWorkspace(ctx) {
   const options = chatOptions(t,peer||'');
   const optionTags=(values,current)=>values.map(([v,label])=>`<option value="${esc(v)}" ${v===current?'selected':''}>${esc(label)}</option>`).join('');
   modal(peer?'Пространство чата':'Мои чаты',`<div class="workspace" id="workspace">
-    <p class="muted">Личные заметки, метки и настройки — только на этом устройстве.</p>
+    <p class="muted">Заметки, папки и оформление синхронизируются зашифрованно. История и очередь отправки — отдельно.</p>
     <div class="workspace-tabs" role="tablist"><button data-pane="organize">Чаты</button><button data-pane="find">Медиа и поиск</button><button data-pane="look">Вид и ответы</button></div>
     <section data-section="organize"><div class="tools-grid">
       <label>Показывать<select id="tools-list-mode">${optionTags([['all','Все, кроме архива'],['archive','Архив'],['favorites','Любимые'],['pinned','Закреплённые'],['groups','Группы'],['direct','Личные'],['unread','Непрочитанные']],t.mode||'all')}</select></label>

@@ -26,7 +26,7 @@ const sealed=await C.seal(await C.vaultKey(account.ident),vault);
 for(const a of [account,other])await broker.publishAsync('catchat/v3/registry/'+a.profile.username,JSON.stringify(a.profile),{qos:1,retain:true});
 const contexts=[],errors=[];
 async function login(mobile=false){const context=await browser.newContext({baseURL:'http://localhost:8002',viewport:mobile?{width:390,height:844}:{width:1440,height:1000}});contexts.push(context);const p=await context.newPage();p.on('pageerror',e=>errors.push(e.message));await p.goto('/');await expect(p.locator('#auth-form')).toBeVisible();await p.evaluate(async({owner,sealed})=>{await new Promise((resolve,reject)=>{const r=indexedDB.open('catchat-web',1);r.onupgradeneeded=()=>r.result.createObjectStore('vaults');r.onsuccess=()=>{const db=r.result,t=db.transaction('vaults','readwrite');t.objectStore('vaults').put(sealed,`mqtt:ws://localhost:9001/mqtt|${owner}`);t.oncomplete=()=>{db.close();resolve();};t.onerror=reject;};r.onerror=reject;});},{owner,sealed});await p.locator('[name=username]').fill(owner);await p.locator('[name=password]').fill(password);await p.locator('.auth-submit').click();await expect(p.locator('#new-chat')).toBeVisible({timeout:30000});await p.locator(`[data-peer=${friend}]`).click();return p;}
-async function panel(p,tab='organize'){await p.locator('#chat-tools').click();await p.locator(`[data-pane=${tab}]`).click();}
+async function panel(p,tab='organize'){await p.locator('#nav-settings').click();await p.locator('#legacy-chat-settings').click();await p.locator(`[data-pane=${tab}]`).click();}
 async function publishProfile(p){await broker.publishAsync('catchat/v3/registry/'+owner,JSON.stringify(p),{qos:1,retain:true});}
 try{
  const desktop=await login(),mobile=await login(true);
@@ -49,7 +49,7 @@ try{
  for(const key of ['pinned','favorite','unread','muted'])await desktop.locator(`[data-chat-pref=${key}]`).check();
  await desktop.locator('#tools-alias').fill('Local alias');await desktop.locator('#tools-folder').fill('Work');await desktop.locator('#tools-note').fill('Private note');await desktop.locator('#tools-color').selectOption('#779edb');await desktop.locator('#tools-save-organize').click();
  await expect(desktop.locator(`[data-peer=${friend}]`)).toContainText('Local alias');
- await expect(mobile.locator('#contact-head')).not.toContainText('Local alias');
+ await expect(mobile.locator('#contact-head')).toContainText('Local alias',{timeout:15000});
  await panel(desktop,'find');
  for(const [kind,n]of [['all',6],['image',2],['video',1],['voice',1],['file',1],['links',1],['text',1]]){await desktop.locator('#tools-kind').selectOption(kind);await expect(desktop.locator('.tool-result')).toHaveCount(n);}
  await desktop.locator('#tools-kind').selectOption('file');await desktop.locator('[data-star]').click();await desktop.locator('#tools-kind').selectOption('bookmarks');await expect(desktop.locator('.tool-result')).toHaveCount(1);
@@ -63,13 +63,13 @@ try{
  await expect(desktop.locator('.bubble').first()).toHaveCSS('font-size','20px');
  await panel(desktop,'look');await desktop.locator('#tools-template').fill('A saved reply');await desktop.locator('#tools-template-add').click();await desktop.locator('[data-insert]').click();await expect(desktop.locator('#draft')).toHaveValue('A saved reply');await expect(desktop.locator('#draft-counter')).toContainText('13');
  await panel(desktop);await desktop.locator('[data-chat-pref=archived]').check();await desktop.locator('#tools-save-organize').click();await expect(desktop.locator(`[data-peer=${friend}]`)).toHaveCount(0);
- await desktop.locator('#nav-tools').click();await desktop.locator('#tools-list-mode').selectOption('archive');await desktop.locator('#tools-save-organize').click();await expect(desktop.locator(`[data-peer=${friend}]`)).toBeVisible();
+ await desktop.locator('#nav-settings').click();await desktop.locator('#legacy-chat-settings').click();await desktop.locator('#tools-list-mode').selectOption('archive');await desktop.locator('#tools-save-organize').click();await expect(desktop.locator(`[data-peer=${friend}]`)).toBeVisible();
  await desktop.reload();await desktop.locator('[name=username]').fill(owner);await desktop.locator('[name=password]').fill(password);await desktop.locator('.auth-submit').click();await expect(desktop.locator(`[data-peer=${friend}]`)).toContainText('Local alias',{timeout:30000});await desktop.locator(`[data-peer=${friend}]`).click();await expect(desktop.locator('#draft')).toHaveValue('A saved reply');
  await panel(desktop);await expect(desktop.locator('#tools-note')).toHaveValue('Private note');
  await desktop.locator('[data-pane=find]').click();await desktop.locator('#tools-kind').selectOption('bookmarks');await expect(desktop.locator('.tool-result')).toHaveCount(1);
  await desktop.locator('#tools-select-all').click();desktop.once('dialog',d=>d.accept());await desktop.locator('#tools-delete').click();await expect(desktop.locator('.message-row')).toHaveCount(5);await expect(mobile.locator('.message-row')).toHaveCount(6);
- await panel(mobile,'look');await mobile.locator('#tools-font').selectOption('18');await mobile.locator('#tools-save-look').click();await expect(mobile.locator('.bubble').first()).toHaveCSS('font-size','18px');
- await panel(mobile,'find');assert(await mobile.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+ await panel(desktop,'look');await desktop.locator('#tools-font').selectOption('18');await desktop.locator('#tools-save-look').click();await expect(mobile.locator('.bubble').first()).toHaveCSS('font-size','18px',{timeout:15000});
+ await mobile.locator('#chat-menu').click();await mobile.locator('#chat-media').click();assert(await mobile.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
  await mobile.screenshot({path:'web/.data/workspace-mobile.png'});await mobile.locator('[data-close]').click();
  await desktop.screenshot({path:'web/.data/workspace-desktop.png'});
  assert.deepEqual(errors,[]);

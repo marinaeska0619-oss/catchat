@@ -35,3 +35,5 @@ execFileSync(process.execPath, ["tests/features.mjs"], {
 });
 
 execFileSync(process.execPath, ["tests/workspace.mjs"], {cwd, env, stdio: "inherit"});
+
+execFileSync(process.execPath, ["tests/next.mjs"], {cwd, env, stdio: "inherit"});

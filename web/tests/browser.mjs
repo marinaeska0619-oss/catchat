@@ -91,8 +91,8 @@ try {
     const section = page.getByRole("region", { name: "Скачать CatChat" });
     await expect(section).toBeVisible();
     for (const [platform, filename] of [
-      ["Android", "CatChat_0.9.2.apk"],
-      ["Windows", "CatChat_0.9.2_Setup.exe"],
+      ["Android", "CatChat_1.0.0.apk"],
+      ["Windows", "CatChat_1.0.0_Setup.exe"],
     ]) {
       const link = section.getByRole("link", {
         name: `Скачать для ${platform}`,

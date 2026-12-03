@@ -372,7 +372,7 @@ def publish(body: Packet, request: Request):
             elif typ == 'typing':
                 valid = body.kind == 'typing' and p.verify_typing(env, own['sign_pub'])
             else:
-                valid = body.kind == 'inbox' and typ in ('text', 'image', 'video', 'file', 'gif', 'voice', 'edit', 'del', 'react', 'group') and p.verify_bytes(own['sign_pub'], env['sig'], p._msg_sig_data(env))
+                valid = body.kind == 'inbox' and typ in ('text', 'image', 'video', 'file', 'gif', 'voice', 'edit', 'del', 'react', 'group', 'feature') and p.verify_bytes(own['sign_pub'], env['sig'], p._msg_sig_data(env))
             if not valid:
                 raise ValueError('signature')
         elif body.kind == 'stories':

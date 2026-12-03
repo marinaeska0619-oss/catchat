@@ -12,6 +12,7 @@ dependencies = [
     "paho-mqtt==2.1.0",
     "cryptography==43.0.1",
     "pillow==11.1.0",
+    "qrcode==7.4.2",
     "cffi==1.17.1; python_version < '3.14'",
     "certifi==2024.8.30",
 ]
@@ -35,6 +36,7 @@ dependencies = ["pyjnius==1.7.0"]
 "android.permission.ACCESS_NETWORK_STATE" = true
 "android.permission.POST_NOTIFICATIONS" = true
 "android.permission.RECORD_AUDIO" = true
+"android.permission.CAMERA" = true
 
 [tool.flet.ios.info]
 NSMicrophoneUsageDescription = "CatChat использует микрофон для записи голосовых сообщений."

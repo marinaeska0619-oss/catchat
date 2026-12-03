@@ -1,3 +1,5 @@
+import * as P from "./personal-sync.js";
+import * as X from "./next-features.js";
 import * as U from "./chat-tools.js";
 import { canApplyProfile } from "./profile-sync.js";
 import * as C from "./crypto.js";
@@ -27,6 +29,7 @@ const icons = {
   attach: '<path d="m8 13 7-7a3 3 0 0 1 4 4L9 20a5 5 0 0 1-7-7L13 2"/>',
   smile:
     '<circle cx="12" cy="12" r="9"/><path d="M8 14s1 3 4 3 4-3 4-3M8 8h.01M16 8h.01"/>',
+  video: '<rect x="3" y="5" width="12" height="14" rx="4"/><path d="m15 9 6-3v12l-6-3"/>',
   mic: '<rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3M8 22h8"/>',
   more: '<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
   shield:
@@ -131,6 +134,7 @@ function stashDraft() {
 let saving = Promise.resolve();
 function save() {
   if (!S.vault) return Promise.resolve();
+  capturePersonal();
   const key = S.key,
     nick = S.profile.username,
     vaultAddress = storageKey(nick),
@@ -218,10 +222,34 @@ function avatar(peer, size = "") {
   const img = p?.avatar_b64;
   return `<span class="avatar color-${hue} ${size}">${img ? `<img src="data:image/jpeg;base64,${esc(img)}" alt="">` : esc(name[0]?.toUpperCase())}</span>`;
 }
+let personalTimer, personalBusy=false, personalDirty=false;
+const personalDevice=localStorage.getItem('catchat-personal-device')||C.id();
+localStorage.setItem('catchat-personal-device',personalDevice);
+function capturePersonal(){if(!S.vault||!S.ident)return;const t=toolsState();if(P.capture(t,personalDevice)){personalDirty=true;clearTimeout(personalTimer);personalTimer=setTimeout(()=>publishPersonal().catch(()=>{}),1200);}}
+async function publishPersonal(){if(personalBusy||!personalDirty||!S.vault||!S.ident||S.blocked)return;personalBusy=true;personalDirty=false;const vault=S.vault,ident=S.ident;try{const personal=await P.seal(toolsState(),ident);if(vault!==S.vault)return;const next=await C.signProfile({...S.profile,personal,ts:C.now(),profile_rev:Math.max(Date.now(),Number(S.profile.profile_rev||S.profile.ts*1000||0)+1)},ident);await api('profile',{method:'PUT',body:JSON.stringify(next)});if(vault===S.vault&&canApplyProfile(S.profile,next))S.profile=next;}catch(e){if(vault===S.vault)personalDirty=true;console.warn('Personal sync pending:',e.message);}finally{personalBusy=false;if(personalDirty&&vault===S.vault){clearTimeout(personalTimer);personalTimer=setTimeout(()=>publishPersonal().catch(()=>{}),5000);}}}
+async function receivePersonal(blob){if(!blob)return;const t=toolsState(),remote=await P.unseal(blob,S.ident);const changed=P.merge(t,remote);if(C.canonical(t._sync.records)!==C.canonical(remote.records)){personalDirty=true;clearTimeout(personalTimer);personalTimer=setTimeout(()=>publishPersonal().catch(()=>{}),1200);}if(changed){applyToolsLook();if($('#chat-list'))renderList();if(S.peer&&$('#contact-head strong'))$('#contact-head strong').textContent=name(S.peer);renderMessages(false);}}
+function pinsFor(peer){S.vault.sharedPins||={};return S.vault.sharedPins[peer]||={};}
+async function toggleSharedPin(m){const group=m.peer.startsWith('#')?S.vault.groups[m.peer.slice(1)]:null;if(group&&group.owner!==S.profile.username)throw Error('В группе закрепляет только владелец');const pins=pinsFor(m.peer),enabled=!pins[m.id]?.enabled;const stamp=[C.now(),C.id()];X.pin(pins,m.id,enabled,stamp);await sendControl('feature',{action:'pin',ref:m.id,enabled},m.peer,stamp);await save();toast(enabled?'Сообщение закреплено':'Закрепление снято');}
+function advancedChat(){const peer=S.peer;if(!peer)return;X.advanced({modal,peer,esc,tools:toolsState(),save,refresh:()=>{renderList();renderMessages(false);},send:(type,meta,data)=>sendMessage(type,meta,data,peer),schedule:()=>scheduleMessage(peer),pins:pinsFor(peer),rows:messages(peer),jump:id=>jumpExact(id),own:S.profile,contact:()=>getProfile(peer),recordCircle:()=>safe(()=>X.recordCircle({modal,esc,send:(type,meta,data)=>sendMessage(type,meta,data,peer)}))()});}
+function jumpExact(id){const all=messages(S.peer),index=all.findIndex(m=>m.id===id);if(index<0)return;S.historyLimit=Math.max(S.historyLimit,all.length-index+10);renderMessages(false);const el=$(`[data-mid="${id}"]`),area=$('#message-area');if(el&&area)area.scrollTop+=el.getBoundingClientRect().top-area.getBoundingClientRect().top-40;}
+function scheduleMessage(peer){S.vault.scheduled||=[];const jobs=S.vault.scheduled.filter(j=>j.peer===peer);const at=new Date(Date.now()+3600000);at.setMinutes(at.getMinutes()-at.getTimezoneOffset());modal('Отложенная отправка',`<form id="schedule-form"><label>Сообщение<textarea name="text" maxlength="10000" required>${esc($('#draft')?.value||'')}</textarea></label><label>Местное время<input name="when" type="datetime-local" value="${at.toISOString().slice(0,16)}" required></label><p class="muted">Очередь на этом устройстве. Вкладка должна работать и быть подключена. После закрытия отправка задержится до следующего входа.</p><p id="schedule-error" class="form-error"></p><button class="primary">Запланировать</button></form><div class="menu-list">${jobs.map(j=>`<button data-cancel-job="${j.id}">${esc(new Date(j.at*1000).toLocaleString('ru'))} · ${esc(j.text.slice(0,40))} · Отменить</button>`).join('')}</div>`,d=>{$('#schedule-form',d).onsubmit=safe(async e=>{e.preventDefault();const f=new FormData(e.target),when=new Date(f.get('when')).getTime()/1000;if(!Number.isFinite(when)||when<=C.now())return $('#schedule-error',d).textContent='Укажите будущее время';S.vault.scheduled.push({id:C.id(),peer,text:f.get('text').trim(),at:when});await save();d.close();toast('Сообщение запланировано на этом устройстве');});for(const b of $$('[data-cancel-job]',d))b.onclick=safe(async()=>{S.vault.scheduled=S.vault.scheduled.filter(j=>j.id!==b.dataset.cancelJob);await save();scheduleMessage(peer);});});}
+let nextBusy=false;
+async function nextTick(){if(!S.vault||nextBusy||S.blocked)return;nextBusy=true;try{const gone=new Set(S.vault.messages.filter(m=>X.expired(m.extra,C.now())).map(m=>m.id));if(gone.size){S.vault.messages=S.vault.messages.filter(m=>!gone.has(m.id));S.vault.outbox=S.vault.outbox.filter(x=>!gone.has(x.env.id));for(const id of gone){const url=urls.get(id);if(url)URL.revokeObjectURL(url);urls.delete(id);}await save();renderMessages(false);renderList();}if(!S.config.online)return;for(const j of [...(S.vault.scheduled||[])]){if(j.at>C.now())continue;if(!S.vault.messages.some(m=>m.id===j.id))await sendMessage('text',{text:j.text},new Uint8Array(),j.peer,j.id);S.vault.scheduled=S.vault.scheduled.filter(x=>x.id!==j.id);await save();}}finally{nextBusy=false;}}
+function leaveChat(){stashDraft();S.peer=null;app.classList.remove('chat-open');renderConversation();renderList();}
+window.addEventListener('popstate',()=>{if(S.peer)leaveChat();});
+let edgeSwipe;
+app.addEventListener('touchstart',e=>{const t=e.changedTouches[0];edgeSwipe=S.peer&&t.clientX<28?{x:t.clientX,y:t.clientY,at:Date.now()}:null;},{passive:true});
+app.addEventListener('touchend',e=>{const t=e.changedTouches[0];if(edgeSwipe&&t.clientX-edgeSwipe.x>90&&Math.abs(t.clientY-edgeSwipe.y)<70&&Date.now()-edgeSwipe.at<800){leaveChat();if(history.state?.catchatChat)history.back();}edgeSwipe=null;},{passive:true});
+
 function toolsState() { return S.vault.tools = U.ensureTools(S.vault.tools); }
 function applyToolsLook() {
   if (!S.vault) return;
   const t = toolsState(), a = t.appearance, c = U.chatOptions(t, S.peer || "");
+  if (a.theme) {
+    const light=a.theme==='light';document.documentElement.classList.toggle('light',light);
+    localStorage.setItem('catchat-theme',light?'light':'dark');
+  }
+  if (a.accent) {localStorage.setItem('catchat-accent',a.accent);applyAppearance();}
   app.dataset.density = a.density || "normal";
   app.classList.toggle("tools-hide-avatars", Boolean(a.hideAvatars));
   app.classList.toggle("tools-focus", Boolean(a.focus));
@@ -229,6 +257,9 @@ function applyToolsLook() {
   app.style.setProperty("--chat-font", (c.font || 16) + "px");
   app.style.setProperty("--bubble-width", (a.width || 78) + "%");
 }
+function editChatNote(peer){const o=U.chatOptions(toolsState(),peer);modal('Заметка к чату',`<form id="chat-note-form"><label>Название для меня<input name="alias" maxlength="80" value="${esc(o.alias||'')}"></label><label>Папка<input name="folder" maxlength="40" value="${esc(o.folder||'')}"></label><label>Личная заметка<textarea name="note" maxlength="4000" rows="4">${esc(o.note||'')}</textarea></label><button class="primary full">Сохранить</button></form>`,d=>{$('#chat-note-form',d).onsubmit=safe(async e=>{e.preventDefault();const f=new FormData(e.target);Object.assign(o,{alias:f.get('alias').trim(),folder:f.get('folder').trim(),note:f.get('note')});await save();renderList();const title=$('#contact-head strong');if(title&&peer===S.peer)title.textContent=name(peer);d.close();});});}
+function mediaLibrary(peer){modal('Медиа и файлы',`<div class="media-filters"><input id="media-query" placeholder="Найти текст или файл" aria-label="Поиск по истории"><select id="media-kind" aria-label="Раздел">${[['image','Фото'],['video','Видео'],['voice','Голосовые'],['file','Файлы'],['links','Ссылки'],['bookmarks','Избранное'],['all','Вся история']].map(([key,title])=>`<option value="${key}">${title}</option>`).join('')}</select></div><div id="media-results" class="media-results"></div>`,d=>{const fill=()=>{const rows=U.filterMessages(messages(peer),toolsState(),{query:$('#media-query',d).value,kind:$('#media-kind',d).value});$('#media-results',d).innerHTML=rows.slice(0,150).map(m=>`<button class="media-result" data-media-jump="${esc(m.id)}">${m.data&&['image','gif'].includes(m.type)?`<img src="${mediaURL(m)}" loading="lazy" alt="Фото">`:icon(m.type==='voice'?'mic':'attach')}<span><strong>${esc((m.text||m.filename||preview(m)).slice(0,120))}</strong><small>${esc(new Date(m.ts*1000).toLocaleString('ru'))}</small></span></button>`).join('')||'<p class="muted">Здесь пока пусто</p>';for(const b of $$('[data-media-jump]',d))b.onclick=()=>{d.close();jumpExact(b.dataset.mediaJump);};};$('#media-query',d).oninput=fill;$('#media-kind',d).onchange=fill;fill();});}
+function createPoll(peer){modal('Опрос в группе','<form id="poll-form"><label>Вопрос<input name="question" maxlength="200" required></label><label>Варианты с новой строки<textarea name="options" rows="4" maxlength="1000" required></textarea></label><p class="muted">2–10 вариантов. Голоса видны участникам.</p><p id="poll-error" class="form-error"></p><button class="primary full">Отправить опрос</button></form>',d=>{$('#poll-form',d).onsubmit=safe(async e=>{e.preventDefault();const f=new FormData(e.target),poll={question:f.get('question').trim(),options:f.get('options').split('\n').map(x=>x.trim()).filter(Boolean)};if(!X.metadata({poll},0).poll)return $('#poll-error',d).textContent='Нужны вопрос и 2–10 вариантов до 100 символов';await sendMessage('text',{text:'Опрос: '+poll.question,poll},new Uint8Array(),peer);d.close();});});}
 function workspace(peer = S.peer) {
   const t = toolsState(), rows = peer ? messages(peer) : S.vault.messages;
   const names = Object.fromEntries([S.profile.username, ...S.vault.peers, ...Object.keys(S.vault.contacts)].map(p => [p,name(p)]));
@@ -368,6 +399,7 @@ function auth(mode = "login") {
             settings: { read: true, typing: true, notifications: false },
           };
       S.vault.drafts ||= {};
+      await receivePersonal(profile.personal);
       if (directMqtt) {
         S.vault.cursor = 0; // MQTT event IDs are local to this page connection.
         const peers = [
@@ -404,14 +436,16 @@ function toggleTheme() {
     "catchat-theme",
     document.documentElement.classList.contains("light") ? "light" : "dark",
   );
+  if(S.vault){toolsState().appearance.theme=document.documentElement.classList.contains('light')?'light':'night';save();}
 }
 function applyAppearance() {
-  const accent = localStorage.getItem("catchat-accent") || "default";
+  const rawAccent = localStorage.getItem("catchat-accent") || "default";
+  const accent = rawAccent==='green'?'default':rawAccent;
   document.documentElement.dataset.accent = [
     "default",
     "blue",
     "violet",
-    "orange",
+    "orange", "pink", "teal",
   ].includes(accent)
     ? accent
     : "default";
@@ -448,7 +482,7 @@ async function getProfile(nick, refresh = false) {
 }
 function shell() {
   app.className = "messenger";
-  app.innerHTML = `<nav class="rail"><a href="#" class="rail-logo" aria-label="CatChat">${logo()}</a><div class="rail-links">${button("Сообщения", "chat", "rail-btn active", 'id="nav-chats"')}${button("Истории", "sun", "rail-btn", 'id="nav-stories"')}${button("Новая группа", "group", "rail-btn", 'id="nav-group"')}</div><div class="rail-bottom">${button("Настройки", "settings", "rail-btn", 'id="nav-settings"')}<button class="rail-btn" id="nav-tools" title="Пространство" aria-label="Пространство">${icon("workspace")}</button><button class="self-avatar" id="my-profile" aria-label="Мой профиль">${avatar(S.profile)}</button></div></nav><aside class="sidebar"><header class="sidebar-head"><div><h1>Сообщения<span id="chat-count"></span></h1><p id="network" class="${S.config.online ? "" : "offline"}">${S.config.online ? "В сети" : "Не в сети"}</p></div>${button("Новый чат", "plus", "new-chat", 'id="new-chat"')}</header><div class="search-box">${icon("search")}<input id="chat-search" placeholder="Поиск в чатах" aria-label="Поиск в чатах"><kbd>⌘ K</kbd></div><div class="story-strip" id="story-strip"></div><div class="list-tabs"><button class="active" data-tab="all">Все чаты <span id="total-count">0</span></button><button data-tab="unread">Непрочитанные <span id="unread-count">0</span></button></div><div class="chat-list" id="chat-list"></div><div class="sidebar-footer">${icon("lock")} Только вы и ваши собеседники <span>✧</span></div></aside><main class="conversation" id="conversation"></main>`;
+  app.innerHTML = `<nav class="rail"><a href="#" class="rail-logo" aria-label="CatChat">${logo()}</a><div class="rail-links">${button("Сообщения", "chat", "rail-btn active", 'id="nav-chats"')}${button("Истории", "sun", "rail-btn", 'id="nav-stories"')}${button("Новая группа", "group", "rail-btn", 'id="nav-group"')}</div><div class="rail-bottom">${button("Настройки", "settings", "rail-btn", 'id="nav-settings"')}<button class="self-avatar" id="my-profile" aria-label="Мой профиль">${avatar(S.profile)}</button></div></nav><aside class="sidebar"><header class="sidebar-head"><div><h1>Сообщения<span id="chat-count"></span></h1><p id="network" class="${S.config.online ? "" : "offline"}">${S.config.online ? "В сети" : "Не в сети"}</p></div>${button("Новый чат", "plus", "new-chat", 'id="new-chat"')}</header><div class="search-box">${icon("search")}<input id="chat-search" placeholder="Поиск в чатах" aria-label="Поиск в чатах"><kbd>⌘ K</kbd></div><div class="story-strip" id="story-strip"></div><div class="list-tabs"><button class="active" data-tab="all">Все чаты <span id="total-count">0</span></button><button data-tab="unread">Непрочитанные <span id="unread-count">0</span></button></div><div class="chat-list" id="chat-list"></div><div class="sidebar-footer">${icon("lock")} Только вы и ваши собеседники <span>✧</span></div></aside><main class="conversation" id="conversation"></main>`;
   $("#new-chat").onclick = newChat;
   $("#nav-group").onclick = newGroup;
   $("#nav-settings").onclick = settings;
@@ -478,7 +512,6 @@ function shell() {
         renderList();
       }),
   );
-  $("#nav-tools").onclick = () => workspace(null);
   applyToolsLook();
   renderList();
   renderStories();
@@ -591,6 +624,7 @@ async function openChat(peer) {
   S.unreadAnchor =
     messages(peer).find((m) => m.from !== S.profile.username && !m.read)?.id ||
     null;
+  if (!S.peer && !history.state?.catchatChat) history.pushState({catchatChat:true},'');
   S.peer = peer;
   const tools=toolsState();U.visitChat(tools,peer);U.chatOptions(tools,peer).unread=false;
   applyToolsLook();
@@ -618,7 +652,7 @@ function renderConversation() {
   }
   const peer = S.peer;
   if (!$("#composer", box))
-    box.innerHTML = `<header class="conversation-head">${button("Назад", "arrow", "icon-btn back", 'id="back"')}<button class="contact-head" id="contact-head">${avatar(peer)}<span><strong>${esc(name(peer))}</strong><small id="peer-status">${statusText(peer)}</small></span></button><div class="head-actions"><button id="chat-tools" class="icon-btn" title="Пространство чата" aria-label="Пространство чата">${icon("workspace")}</button>${button("Поиск в переписке", "search", "icon-btn", 'id="message-search"')}${button("О чате", "more", "icon-btn", 'id="chat-menu"')}</div></header><div class="chat-search-panel" hidden><input id="message-filter" placeholder="Найти сообщение…" aria-label="Найти сообщение">${button("Закрыть поиск", "close", "icon-btn", 'id="close-filter"')}</div><div class="message-area" id="message-area"><div class="encryption-banner">${icon("lock")} Этот разговор виден только его участникам.</div><div id="messages"></div></div><div class="jump-controls"><button id="jump-unread" hidden>К новым сообщениям</button><button id="jump-latest" hidden>↓ Вниз <span id="jump-count"></span></button></div><div id="reply-bar"></div><form class="composer" id="composer">${button("Прикрепить файл", "attach", "icon-btn", 'type="button" id="attach"')}<textarea id="draft" rows="1" maxlength="10000" placeholder="Сообщение…" aria-label="Сообщение"></textarea>${button("Эмодзи", "smile", "icon-btn", 'type="button" id="emoji"')}${button("Голосовое сообщение", "mic", "icon-btn", 'type="button" id="record"')}${button("Отправить", "send", "send-btn", 'type="submit" id="send"')}</form><div class="composer-hint"><span id="draft-counter" aria-label="Символов в черновике"></span> Enter — отправить <span>Shift + Enter — новая строка</span>${icon("lock")}</div><input type="file" id="attachment" hidden>`;
+    box.innerHTML = `<header class="conversation-head">${button("Назад", "arrow", "icon-btn back", 'id="back"')}<button class="contact-head" id="contact-head">${avatar(peer)}<span><strong>${esc(name(peer))}</strong><small id="peer-status">${statusText(peer)}</small></span></button><div class="head-actions">${button("Поиск в переписке", "search", "icon-btn", 'id="message-search"')}${button("О чате", "more", "icon-btn", 'id="chat-menu"')}</div></header><div class="chat-search-panel" hidden><input id="message-filter" placeholder="Найти сообщение…" aria-label="Найти сообщение">${button("Закрыть поиск", "close", "icon-btn", 'id="close-filter"')}</div><div class="message-area" id="message-area"><div class="encryption-banner">${icon("lock")} Этот разговор виден только его участникам.</div><div id="messages"></div></div><div class="jump-controls"><button id="jump-unread" hidden>К новым сообщениям</button><button id="jump-latest" hidden>↓ Вниз <span id="jump-count"></span></button></div><div id="reply-bar"></div><form class="composer" id="composer">${button("Прикрепить файл", "attach", "icon-btn", 'type="button" id="attach"')}<textarea id="draft" rows="1" maxlength="10000" placeholder="Сообщение…" aria-label="Сообщение"></textarea>${button("Эмодзи", "smile", "icon-btn", 'type="button" id="emoji"')}${button("Записать кружочек", "video", "icon-btn", 'type="button" id="circle-record"')}${button("Голосовое сообщение", "mic", "icon-btn", 'type="button" id="record"')}${button("Отправить", "send", "send-btn", 'type="submit" id="send"')}</form><div class="composer-hint"><span id="draft-counter" aria-label="Символов в черновике"></span> Enter — отправить <span>Shift + Enter — новая строка</span>${icon("lock")}</div><input type="file" id="attachment" hidden>`;
   $("#contact-head").innerHTML =
     `${avatar(peer)}<span><strong>${esc(name(peer))}</strong><small id="peer-status">${statusText(peer)}</small></span>`;
   const draft = Object.hasOwn(S.vault.drafts || {}, peer)
@@ -631,13 +665,7 @@ function renderConversation() {
   $("#message-filter").value = "";
   $(".chat-search-panel").hidden = true;
   renderReply();
-  $("#back").onclick = () => {
-    stashDraft();
-    S.peer = null;
-    app.classList.remove("chat-open");
-    renderConversation();
-    renderList();
-  };
+  $("#back").onclick = () => {leaveChat();if(history.state?.catchatChat)history.back();};
   $("#contact-head").onclick = () => peerInfo(S.peer);
   $("#chat-menu").onclick = () => chatMenu(S.peer);
   $("#message-search").onclick = () => {
@@ -657,7 +685,7 @@ function renderConversation() {
     e.target.value = "";
   });
   $("#emoji").onclick = emojiPicker;
-  $("#chat-tools").onclick = () => workspace();
+  $("#circle-record").onclick = safe(() => X.recordCircle({modal,esc,send:(type,meta,data)=>sendMessage(type,meta,data,peer)}));
   $("#record").onclick = safe(recordVoice);
   $("#composer").onsubmit = safe(async (e) => {
     e.preventDefault();
@@ -765,11 +793,14 @@ function renderMessages(scroll = true) {
             m.type === "image" || m.type === "gif"
               ? `<a href="${url}" target="_blank" rel="noopener"><img class="message-image" src="${url}" alt="${esc(m.filename || "Фотография")}" loading="lazy"></a>`
               : m.type === "video"
-                ? `<video src="${url}" controls preload="metadata"></video>`
+                ? `<video class="${m.extra?.circle?'circle-video':''}" src="${url}" controls playsinline preload="metadata"></video>`
                 : m.type === "voice"
-                  ? `<audio src="${url}" controls preload="metadata"></audio>`
+                  ? `<audio data-voice="${m.id}" src="${url}" controls preload="metadata"></audio><button data-voice-speed="${m.id}">${S.vault.voiceRate||1}×</button>`
                   : `<a class="file-card" href="${url}" download="${esc(m.filename || "file")}">${icon("download")}<span>${esc(m.filename || "Файл")}<small>${Math.ceil(C.un64(m.data).length / 1024)} КБ · Скачать</small></span></a>`;
         }
+        if(m.extra?.poll)body=X.pollHTML(m,esc);
+        if(pinsFor(S.peer)[m.id]?.enabled)body='<small class="pin-badge">⌁ Закреплено</small>'+body;
+        if(m.extra?.expires_at)body+='<small class="expiry-badge">Исчезнет '+esc(new Date(m.extra.expires_at*1000).toLocaleString('ru'))+'</small>';
         return (
           label +
           `<div class="message-row ${mine ? "mine" : ""}" data-mid="${m.id}">${!mine && S.peer.startsWith("#") ? avatar(m.from, "tiny") : ""}<div class="bubble">${!mine && S.peer.startsWith("#") ? `<b class="sender-name">${esc(name(m.from))}</b>` : ""}${m.reply ? `<div class="reply-preview" role="button" tabindex="0" data-reply-jump="${esc(m.reply.id)}"><strong>${esc(name(m.reply.sender))}</strong><span>${esc(m.reply.preview)}</span></div>` : ""}${body}<div class="message-meta">${m.imported && m.status === "pending" ? "Импортировано · не отправлено · " : ""}${m.edited ? "изменено · " : ""}${time(m.ts)} ${mine ? `<span class="${m.status === "read" ? "read" : ""}">${m.failed ? "!" : m.status === "pending" ? "◷" : m.status === "sent" ? "✓" : "✓✓"}</span>` : ""}</div>${m.failed ? `<button class="retry-message" data-retry="${m.id}">Повторить отправку</button>` : ""}${
@@ -812,6 +843,9 @@ function renderMessages(scroll = true) {
         await flushOutbox();
       })),
   );
+  $$('[data-vote]',root).forEach(b=>b.onclick=safe(async()=>{const m=S.vault.messages.find(m=>m.id===b.dataset.vote);if(!m?.extra?.poll)return;const stamp=[C.now(),C.id()],option=Number(b.dataset.option);X.vote(m.extra.poll,S.profile.username,option,stamp);await sendControl('feature',{action:'vote',ref:m.id,option},m.peer,stamp);await save();renderMessages(false);}));
+  $$('audio[data-voice]',root).forEach(audio=>{const id=audio.dataset.voice;audio.playbackRate=S.vault.voiceRate||1;audio.onloadedmetadata=()=>{const position=S.vault.voicePositions?.[id]||0;if(position&&position<audio.duration-1)audio.currentTime=position;};let last=0;audio.ontimeupdate=()=>{if(Date.now()-last<1500)return;last=Date.now();S.vault.voicePositions||={};S.vault.voicePositions[id]=audio.currentTime;save();};audio.onended=()=>{delete S.vault.voicePositions?.[id];save();};});
+  $$('[data-voice-speed]',root).forEach(b=>b.onclick=()=>{const rates=[1,1.5,2];S.vault.voiceRate=rates[(rates.indexOf(S.vault.voiceRate||1)+1)%3];for(const a of $$('audio[data-voice]',root))a.playbackRate=S.vault.voiceRate;for(const button of $$('[data-voice-speed]',root))button.textContent=S.vault.voiceRate+'×';save();});
   $$("[data-reply-jump]",root).forEach(b=>{b.onclick=()=>{const id=b.dataset.replyJump;const all=messages(S.peer),index=all.findIndex(m=>m.id===id);if(index<0)return toast("Сообщение отсутствует на этом устройстве");S.historyLimit=Math.max(S.historyLimit,all.length-index+10);renderMessages(false);const el=$(`[data-mid="${id}"]`);if(el)area.scrollTop+=el.getBoundingClientRect().top-area.getBoundingClientRect().top-40;};b.onkeydown=e=>{if(e.key==='Enter')b.click();};});
   if (scroll) {
     const a = $("#message-area");
@@ -1017,7 +1051,7 @@ async function sendFile(file) {
     },
   );
 }
-async function sendMessage(type, meta, data = new Uint8Array(), peer = S.peer) {
+async function sendMessage(type, meta, data = new Uint8Array(), peer = S.peer, messageId = null) {
   if (S.blocked) throw Error(S.blocked.title);
   if (!peer) throw Error("Сначала выберите чат");
   S.busy = true;
@@ -1032,7 +1066,10 @@ async function sendMessage(type, meta, data = new Uint8Array(), peer = S.peer) {
         )
       : [peer];
     if (!recipients.length) throw Error("В группе нет доступных получателей");
-    const mid = C.id();
+    const mid = messageId || C.id();
+    const ttl=U.chatOptions(toolsState(),peer).ttl||0;
+    if(X.TTLS.includes(ttl)&&ttl)meta={...meta,ttl};
+    const extra=X.metadata(meta,C.now());
     const envs = [];
     for (const nick of recipients) {
       const p = await getProfile(nick);
@@ -1062,6 +1099,7 @@ async function sendMessage(type, meta, data = new Uint8Array(), peer = S.peer) {
       read: true,
       reactions: {},
       reply: meta.reply,
+      extra,
     };
     S.vault.messages.push(m);
     if (!S.vault.peers.includes(peer)) S.vault.peers.push(peer);
@@ -1105,7 +1143,7 @@ async function flushOutbox() {
     flushing = false;
   }
 }
-async function sendControl(type, meta, peer = S.peer) {
+async function sendControl(type, meta, peer = S.peer, stamp = [C.now(),C.id()]) {
   const group = peer.startsWith("#") ? S.vault.groups[peer.slice(1)] : null;
   if (group) meta = { ...meta, group: peer.slice(1) };
   const recipients = group
@@ -1124,6 +1162,7 @@ async function sendControl(type, meta, peer = S.peer) {
       p.enc_pub,
       type,
       C.frame(meta),
+      stamp[1],stamp[0],
     );
     S.vault.outbox.push({ peer: nick, env });
   }
@@ -1165,6 +1204,8 @@ async function incoming(event) {
     const profile = JSON.parse(C.text.decode(raw));
     if (!(await C.verifyProfile(profile)) || profile.username !== nick) return;
     const old = nick === S.profile.username ? S.profile : S.vault.contacts[nick];
+    if (nick===S.profile.username && old?.enc_pub===profile.enc_pub && old?.sign_pub===profile.sign_pub)
+      await receivePersonal(profile.personal);
     if (!canApplyProfile(old, profile)) return;
     if (nick === S.profile.username) {
       S.profile = profile;
@@ -1324,6 +1365,14 @@ async function incoming(event) {
     )
       return;
   }
+  if(env.type==='feature'){
+    const target=S.vault.messages.find(m=>m.id===meta.ref&&m.peer===peer);
+    if(target){if(meta.action==='vote')X.vote(target.extra?.poll,env.from,meta.option,[env.ts,env.id]);
+      if(meta.action==='pin'){const g=peer.startsWith('#')?S.vault.groups[peer.slice(1)]:null;if(!g||g.owner===env.from)X.pin(pinsFor(peer),meta.ref,meta.enabled===true,[env.ts,env.id]);}}
+    await ack(env.from,env.id,'delivered');return;
+  }
+  const extra=X.metadata(meta,env.ts);
+  if(X.expired(extra,C.now())){await ack(env.from,env.id,'delivered');return;}
   if (["edit", "del", "react"].includes(env.type)) {
     const m = S.vault.messages.find(
       (m) => m.id === meta.ref && m.peer === peer,
@@ -1372,6 +1421,7 @@ async function incoming(event) {
     read: S.peer === peer && !document.hidden && atBottom(),
     reactions: {},
     reply,
+    extra,
   };
   if (!m.read && S.peer === peer && !S.unreadAnchor) S.unreadAnchor = m.id;
   S.vault.messages.push(m);
@@ -1385,6 +1435,7 @@ async function incoming(event) {
     !m.read &&
     S.vault.settings.notifications &&
     !U.chatOptions(toolsState(),peer).muted &&
+    !P.quietNow(toolsState().quiet) &&
     "Notification" in window &&
     Notification.permission === "granted"
   ) {
@@ -1402,7 +1453,8 @@ async function incoming(event) {
       };
       S.notifications.set(peer, notification);
     } catch {
-      /* Some mobile browsers require a service worker; do not lose messages. */
+      const registration=await navigator.serviceWorker?.getRegistration();
+      if(registration)await registration.showNotification('CatChat · '+name(peer),{body:'Новое зашифрованное сообщение',icon:'/icon.png',tag:'catchat-'+peer});
     }
   }
 }
@@ -1410,6 +1462,7 @@ async function poll(generation) {
   let cycles = 0;
   while (S.vault && generation === S.generation) {
     try {
+      await nextTick();
       const result = await api("events?after=" + S.vault.cursor);
       if (generation !== S.generation) return;
       const wasAtBottom = atBottom();
@@ -1476,13 +1529,14 @@ function messageMenu(mid) {
   const mine = m.from === S.profile.username;
   modal(
     "Сообщение",
-    `<div class="reaction-picker">${REACTIONS.map((e) => `<button data-react="${e}" aria-label="Реакция ${e}" aria-pressed="${m.reactions?.[S.profile.username] === e}">${e}</button>`).join("")}</div><div class="menu-list"><button id="bookmark-action">${toolsState().bookmarks.includes(mid)?'★ Убрать из избранного':'☆ В избранное'}</button><button id="details-action">Подробности и реакции</button><button id="quote-action">Копировать цитату с автором</button><button id="workspace-action">Выбор сообщений и поиск</button><button id="reply-action">Ответить ↩</button>${m.type === "text" ? '<button id="copy-action">Скопировать текст</button>' : ""}${mine && m.type === "text" ? '<button id="edit-action">Изменить</button>' : ""}${m.failed ? '<button id="retry-action">Повторить отправку</button>' : ""}${mine ? '<button class="danger" id="delete-action">Удалить для всех</button>' : ""}</div>`,
+    `<div class="reaction-picker">${REACTIONS.map((e) => `<button data-react="${e}" aria-label="Реакция ${e}" aria-pressed="${m.reactions?.[S.profile.username] === e}">${e}</button>`).join("")}</div><div class="menu-list"><button id="shared-pin-action">Закрепить / открепить для участников</button><button id="bookmark-action">${toolsState().bookmarks.includes(mid)?'★ Убрать из избранного':'☆ В избранное'}</button><button id="details-action">Подробности и реакции</button><button id="quote-action">Копировать цитату с автором</button><button id="workspace-action">Медиа и поиск</button><button id="reply-action">Ответить ↩</button>${m.type === "text" ? '<button id="copy-action">Скопировать текст</button>' : ""}${mine && m.type === "text" ? '<button id="edit-action">Изменить</button>' : ""}${m.failed ? '<button id="retry-action">Повторить отправку</button>' : ""}${mine ? '<button class="danger" id="delete-action">Удалить для всех</button>' : ""}</div>`,
     (d) => {
       d.classList.add("message-sheet");
+      $("#shared-pin-action",d).onclick=safe(async()=>{await toggleSharedPin(m);d.close();renderMessages(false);});
       $("#bookmark-action",d).onclick=safe(async()=>{const t=toolsState();t.bookmarks=t.bookmarks.includes(mid)?t.bookmarks.filter(id=>id!==mid):[...t.bookmarks,mid];await save();d.close();});
       $("#details-action",d).onclick=()=>modal("Подробности сообщения",`<dl class="message-details"><dt>Автор</dt><dd>${esc(name(m.from))} · @${esc(m.from)}</dd><dt>Время</dt><dd>${esc(new Date(m.ts*1000).toLocaleString('ru'))}</dd><dt>ID</dt><dd>${esc(m.id)}</dd><dt>Тип / статус</dt><dd>${esc(m.type)} / ${esc(m.status||'')}</dd><dt>Вложение</dt><dd>${esc(m.filename||'—')} · ${m.data?C.un64(m.data).length:0} байт</dd><dt>Реакции</dt><dd>${Object.entries(m.reactions||{}).map(([who,e])=>esc(e+' '+name(who))).join('<br>')||'Нет'}</dd></dl>`);
       $("#quote-action",d).onclick=safe(async()=>{await navigator.clipboard.writeText(U.transcript([m],{[m.from]:name(m.from)}));d.close();toast("Цитата скопирована");});
-      $("#workspace-action",d).onclick=()=>workspace();
+      $("#workspace-action",d).onclick=()=>mediaLibrary(S.peer);
       $$("[data-react]", d).forEach(
         (b) =>
           (b.onclick = safe(async () => {
@@ -1658,9 +1712,15 @@ function peerInfo(peer) {
 function chatMenu(peer) {
   modal(
     "О разговоре",
-    `<div class="menu-list"><button id="show-peer">${peer.startsWith("#") ? "Участники группы" : "Профиль и ключ безопасности"}</button><button id="export-chat">Скачать историю (JSON, без шифрования)</button><button class="danger" id="clear-chat">Очистить историю в этом браузере</button><button class="danger" id="remove-chat">${peer.startsWith("#") ? "Покинуть группу" : "Удалить чат из списка"}</button></div>`,
+    `<div class="menu-list"><button id="show-peer">${peer.startsWith("#") ? "Участники группы" : "Профиль и ключ безопасности"}</button><button id="chat-media">Медиа и файлы</button><button id="chat-note">Заметка и папка</button><button id="chat-mute">${U.chatOptions(toolsState(),peer).muted?'Включить уведомления':'Без уведомлений'}</button>${peer.startsWith('#')?'<button id="extra-poll">Создать опрос</button>':''}<button id="extra-schedule">Отложить сообщение</button><button id="chat-pins">Закреплённые сообщения</button><button id="export-chat">Скачать историю (JSON, без шифрования)</button><button class="danger" id="clear-chat">Очистить историю в этом браузере</button><button class="danger" id="remove-chat">${peer.startsWith("#") ? "Покинуть группу" : "Удалить чат из списка"}</button></div>`,
     (d) => {
       $("#show-peer", d).onclick = () => peerInfo(peer);
+      $("#chat-media",d).onclick=()=>mediaLibrary(peer);
+      $("#chat-note",d).onclick=()=>editChatNote(peer);
+      $("#chat-mute",d).onclick=safe(async()=>{const o=U.chatOptions(toolsState(),peer);o.muted=!o.muted;await save();d.close();});
+      $("#extra-poll",d)?.addEventListener('click',()=>createPoll(peer));
+      $("#extra-schedule",d).onclick=()=>scheduleMessage(peer);
+      $("#chat-pins",d).onclick=()=>modal('Закреплённые сообщения',`<div class="menu-list">${messages(peer).filter(m=>pinsFor(peer)[m.id]?.enabled).map(m=>`<button data-pinned-jump="${esc(m.id)}">${esc(m.text||preview(m))}</button>`).join('')||'<p class="muted">Пока пусто</p>'}</div>`,d=>{for(const b of $$('[data-pinned-jump]',d))b.onclick=()=>{d.close();jumpExact(b.dataset.pinnedJump);};});
       $("#export-chat", d).onclick = () =>
         download(
           "catchat-" + peer + ".json",
@@ -1814,7 +1874,7 @@ function settings() {
   const p = S.profile;
   modal(
     "Настройки",
-    `<form id="profile-form"><div class="profile-edit">${avatar(p, "large")}<div><strong>@${esc(p.username)}</strong><label class="text-button">Изменить фото<input type="file" id="avatar-file" accept="image/jpeg,image/png,image/webp" hidden></label></div></div><div class="profile-actions"><button type="button" id="refresh-own-profile">Обновить с другого устройства</button><button type="button" id="remove-own-avatar">Убрать фото</button></div><label>Имя<input name="name" value="${esc(p.name)}" maxlength="80" required></label><label>О себе<textarea name="bio" maxlength="300" placeholder="Пару слов о вас…">${esc(p.bio || "")}</textarea></label><button class="primary full">Сохранить профиль</button><p class="form-error" id="profile-error"></p></form><div class="settings-section"><h3>Как вам удобно</h3><label class="setting-row"><span>Отправлять отметки о прочтении</span><input id="read-setting" type="checkbox" ${S.vault.settings.read ? "checked" : ""}></label><label class="setting-row"><span>Показывать «печатает»</span><input id="typing-setting" type="checkbox" ${S.vault.settings.typing ? "checked" : ""}></label><label class="setting-row"><span>Уведомления в браузере</span><input id="notification-setting" type="checkbox" ${S.vault.settings.notifications ? "checked" : ""}></label><label class="setting-row"><span>Анимированные смайлики</span><input id="emoji-animation-setting" type="checkbox" ${S.vault.settings.animateEmoji !== false ? "checked" : ""}></label><button class="setting-row" id="theme-setting"><span>Сменить светлую / тёмную тему</span>${icon("sun")}</button><label class="setting-row"><span>Цвет оформления</span><select id="accent-setting"><option value="default">Зелёный</option><option value="blue">Синий</option><option value="violet">Фиолетовый</option><option value="orange">Оранжевый</option></select></label><label class="setting-row"><span>Логотип в цвет темы</span><input id="logo-tint-setting" type="checkbox"></label><button id="test-notification" class="setting-row">Проверить уведомления</button></div><div class="menu-list"><button id="backup">${icon("download")} Скачать зашифрованную копию</button><label class="import-label">Импортировать копию<input id="restore" type="file" accept=".json" hidden></label><button id="transfer-history">Перенос истории — Android / Windows / Web</button><button id="terms-setting">Конфиденциальность и условия</button><button id="logout" class="danger">${icon("logout")} Выйти из аккаунта</button></div>${downloadsHTML()}<p class="tiny-note"><button type="button" id="web-version">CatChat ${A.APP_VERSION} Web</button><br>Ключи открыты только в памяти вкладки. История зашифрована в этом браузере. При выходе она сохраняется.</p>`,
+    `<form id="profile-form"><div class="profile-edit">${avatar(p, "large")}<div><strong>@${esc(p.username)}</strong><label class="text-button">Изменить фото<input type="file" id="avatar-file" accept="image/jpeg,image/png,image/webp" hidden></label></div></div><div class="profile-actions"><button type="button" id="refresh-own-profile">Обновить с другого устройства</button><button type="button" id="remove-own-avatar">Убрать фото</button></div><label>Имя<input name="name" value="${esc(p.name)}" maxlength="80" required></label><label>О себе<textarea name="bio" maxlength="300" placeholder="Пару слов о вас…">${esc(p.bio || "")}</textarea></label><button class="primary full">Сохранить профиль</button><p class="form-error" id="profile-error"></p></form><div class="settings-section"><h3>Как вам удобно</h3><label class="setting-row"><span>Отправлять отметки о прочтении</span><input id="read-setting" type="checkbox" ${S.vault.settings.read ? "checked" : ""}></label><label class="setting-row"><span>Показывать «печатает»</span><input id="typing-setting" type="checkbox" ${S.vault.settings.typing ? "checked" : ""}></label><label class="setting-row"><span>Уведомления в браузере</span><input id="notification-setting" type="checkbox" ${S.vault.settings.notifications ? "checked" : ""}></label><label class="setting-row"><span>Анимированные смайлики</span><input id="emoji-animation-setting" type="checkbox" ${S.vault.settings.animateEmoji !== false ? "checked" : ""}></label><button class="setting-row" id="theme-setting"><span>Сменить светлую / тёмную тему</span>${icon("sun")}</button><label class="setting-row"><span>Цвет оформления</span><select id="accent-setting"><option value="default">Зелёный</option><option value="blue">Синий</option><option value="violet">Фиолетовый</option><option value="orange">Оранжевый</option><option value="pink">Розовый</option><option value="teal">Бирюзовый</option></select></label><label class="setting-row"><span>Логотип в цвет темы</span><input id="logo-tint-setting" type="checkbox"></label><button id="test-notification" class="setting-row">Проверить уведомления</button></div><div class="menu-list"><button id="backup">${icon("download")} Скачать зашифрованную копию</button><label class="import-label">Импортировать копию<input id="restore" type="file" accept=".json" hidden></label><button id="legacy-chat-settings">Дополнительные настройки чатов</button><button id="transfer-history">Перенос истории — Android / Windows / Web</button><button id="terms-setting">Конфиденциальность и условия</button><button id="logout" class="danger">${icon("logout")} Выйти из аккаунта</button></div>${downloadsHTML()}<p class="tiny-note"><button type="button" id="web-version">CatChat ${A.APP_VERSION} Web</button><br>Ключи открыты только в памяти вкладки. История зашифрована в этом браузере. При выходе она сохраняется.</p>`,
     (d) => {
       let avatarData = p.avatar_b64;
       $("#refresh-own-profile", d).onclick = safe(async () => {
@@ -1858,7 +1918,7 @@ function settings() {
         const b = $(".primary", d);
         b.disabled = true;
         try {
-          if (S.profile.sig !== p.sig) throw Error("Профиль изменён на другом устройстве. Откройте настройки заново перед сохранением.");
+          if (S.profile.name !== p.name || S.profile.bio !== p.bio || S.profile.avatar_b64 !== p.avatar_b64) throw Error("Профиль изменён на другом устройстве. Откройте настройки заново перед сохранением.");
           const f = new FormData(e.target);
           const profile = await C.signProfile(
             {
@@ -1912,12 +1972,14 @@ function settings() {
         renderMessages(false);
         await save();
       });
+      $("#legacy-chat-settings",d).onclick=()=>workspace(S.peer);
       $("#theme-setting", d).onclick = toggleTheme;
       $("#accent-setting", d).value =
         localStorage.getItem("catchat-accent") || "default";
       $("#accent-setting", d).onchange = (event) => {
         localStorage.setItem("catchat-accent", event.target.value);
         applyAppearance();
+        toolsState().appearance.accent=event.target.value;save();
       };
       $("#logo-tint-setting", d).checked =
         localStorage.getItem("catchat-logo-tint") === "true";
@@ -2014,6 +2076,7 @@ function settings() {
   );
 }
 async function closeSession() {
+  clearTimeout(personalTimer);personalDirty=false;
   stashDraft();
   clearTimeout(draftTimer);
   if (S.vault) await save();

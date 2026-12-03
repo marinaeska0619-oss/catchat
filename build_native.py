@@ -27,6 +27,17 @@ def app_version():
     raise ValueError("APP_VERSION missing or invalid")
 
 
+def app_build_number():
+    tree = ast.parse((ROOT / "main.py").read_text(encoding="utf-8"))
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "APP_BUILD" for t in node.targets):
+            number = ast.literal_eval(node.value)
+            if type(number) is int and number > 0:
+                return number
+    major, minor, patch = map(int, app_version().split("."))
+    return major * 10000 + minor * 100 + patch
+
+
 def project_for_build(text, version):
     """Runtime-only metadata update: a main.py-only upgrade need not change main's TOML."""
     text, count = re.subn(r'(?m)^version\s*=\s*"[^"\n]+"', f'version = "{version}"', text, count=1)
@@ -48,6 +59,16 @@ def project_for_build(text, version):
         text = text[:android.start()] + section + text[android.end():]
     else:
         text += "\n[tool.flet.android]\nmin_sdk_version = 23\n"
+    if '"qrcode==7.4.2"' not in text:
+        text = re.sub(r'(?m)^dependencies\s*=\s*\[', 'dependencies = ["qrcode==7.4.2", ', text, count=1)
+    permission = re.search(r"(?ms)^\[tool\.flet\.android\.permission\][^\n]*\n.*?(?=^\[|\Z)", text)
+    if permission:
+        section = permission.group(0)
+        if '"android.permission.CAMERA"' not in section:
+            section += '\n"android.permission.CAMERA" = true\n'
+        text = text[:permission.start()] + section + text[permission.end():]
+    else:
+        text += '\n[tool.flet.android.permission]\n"android.permission.CAMERA" = true\n'
     # record 5.x allows newer platform-interface 1.x releases with breaking
     # signatures; the old Flet recorder then fails even on Android/Windows
     # because Dart still compiles record_linux. Pin the coherent 5.2.1 suite.
@@ -87,9 +108,8 @@ def build(platform):
         assets = ROOT / "assets"
         assets.mkdir(exist_ok=True)
         shutil.copyfile(ROOT / "icon.png", assets / "icon.png")
-        major, minor, patch = map(int, version.split("."))
         run_logged(["flet", "build", platform, "--verbose", "--no-rich-output", "--skip-flutter-doctor",
-                    "--build-version", version, "--build-number", str(major * 10000 + minor * 100 + patch)])
+                    "--build-version", version, "--build-number", str(app_build_number())])
     finally:
         project.write_bytes(original)
 
@@ -129,8 +149,8 @@ UninstallDisplayIcon={{app}}\\{executable.name}
 [Files]
 Source: "{output}\\*"; DestDir: "{{app}}"; Flags: ignoreversion recursesubdirs createallsubdirs
 [Icons]
-Name: "{{group}}\\CatChat"; Filename: "{{app}}\\{executable.name}"
-Name: "{{userdesktop}}\\CatChat"; Filename: "{{app}}\\{executable.name}"; Tasks: desktopicon
+Name: "{{group}}\\CatChat"; Filename: "{{app}}\\{executable.name}"; AppUserModelID: "CatChat.Telephone.Desktop"
+Name: "{{userdesktop}}\\CatChat"; Filename: "{{app}}\\{executable.name}"; Tasks: desktopicon; AppUserModelID: "CatChat.Telephone.Desktop"
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
 [Run]

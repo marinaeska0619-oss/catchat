@@ -1,5 +1,7 @@
 import flet as ft
 import chat_tools as ct
+import personal_sync as ps
+import chat_extras as extras
 import base64
 import asyncio
 import math
@@ -65,6 +67,7 @@ try:  # разрешение на уведомления (Android 13+)
 except Exception:
     fph = None
 APP_VERSION = "1.0.0"
+APP_BUILD = 10001
 
 #EMQX Cloud
 MQTT_HOST = os.getenv("CATCHAT_MQTT_HOST", "eebdf7ae.ala.asia-southeast1.emqxsl.com")
@@ -91,7 +94,7 @@ ST_PENDING, ST_SENT, ST_DELIVERED, ST_READ = 0, 1, 2, 3
 
 
 MSG_TYPES = ("text", "image", "file", "gif", "video", "voice")
-CONTROL_TYPES = ("edit", "del", "react", "group")  # служебные пакеты: правка/удаление/реакция/группа
+CONTROL_TYPES = ("edit", "del", "react", "group", "feature")  # служебные пакеты: правка/удаление/реакция/группа
 REACTIONS = ["👍", "❤️", "😂", "😮", "😢", "🔥", "🙏", "👎",
              "🥰", "😍", "🤣", "😭", "🤔", "🤯", "😎", "🥳",
              "👏", "🙌", "🤝", "💪", "🫶", "💯", "🎉", "✨",
@@ -543,6 +546,8 @@ class SystemNotifier:
         self.lock = threading.Lock()
         self.ids = {}
         self.failed = False
+        self.last_error = ""
+        self.last_sent = 0
 
     def _id(self, key):
         if key not in self.ids:
@@ -573,7 +578,10 @@ class SystemNotifier:
                 elif sys.platform.startswith("linux"):
                     args = ["notify-send", "-a", "CatChat"] + (["-i", icon_path] if icon_path else []) + [title, body]
                     subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            except Exception:
+                self.last_error = ""
+                self.last_sent = time.time()
+            except Exception as ex:
+                self.last_error = type(ex).__name__ + ": " + str(ex)
                 traceback.print_exc()
 
     # --- Android: только классы android.* через pyjnius (свои Java-классы не нужны)
@@ -597,17 +605,22 @@ class SystemNotifier:
         try:
             from jnius import autoclass, cast
         except Exception:
-            self.failed = True  # pyjnius не собран в APK — молча выключаемся
-            print("[notify] pyjnius недоступен — системные уведомления выключены")
-            return
+            raise RuntimeError("В APK нет pyjnius: уведомления Android недоступны")
         ctx = self._android_context()
         if ctx is None:
-            return
+            raise RuntimeError("Не найден Android Context")
         String = autoclass("java.lang.String")
         sdk = autoclass("android.os.Build$VERSION").SDK_INT
         nm = cast("android.app.NotificationManager", ctx.getSystemService(String("notification")))
+        if sdk >= 33 and ctx.checkSelfPermission(String("android.permission.POST_NOTIFICATIONS")) != 0:
+            raise RuntimeError("Android запретил уведомления. Разреши их в системных настройках CatChat.")
+        if sdk >= 24 and not nm.areNotificationsEnabled():
+            raise RuntimeError("Уведомления CatChat выключены в настройках Android")
         Builder = autoclass("android.app.Notification$Builder")
         if sdk >= 26:
+            previous = nm.getNotificationChannel(String(self.CHANNEL))
+            if previous is not None and previous.getImportance() == 0:
+                raise RuntimeError("Канал «Сообщения» заблокирован. Включи его в настройках CatChat.")
             channel = autoclass("android.app.NotificationChannel")(String(self.CHANNEL), String("Сообщения"), 4)
             channel.enableVibration(True)
             channel.setShowBadge(True)
@@ -661,11 +674,15 @@ class SystemNotifier:
                 pass
 
     # --- Windows: «тост» через WinRT из PowerShell (без сторонних пакетов)
-    WIN_APP_ID = r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe"
+    WIN_APP_ID = "CatChat.Telephone.Desktop"
     WIN_PS = (
         "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]"
         " > $null; [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime]"
-        " > $null; $x = New-Object Windows.Data.Xml.Dom.XmlDocument; $x.LoadXml($env:CC_TOAST);"
+        " > $null; $ErrorActionPreference = 'Stop';"
+        r" $p = 'HKCU:\Software\Classes\AppUserModelId\' + $env:CC_APPID;"
+        " New-Item -Path $p -Force > $null;"
+        " New-ItemProperty -Path $p -Name DisplayName -Value 'CatChat' -PropertyType String -Force > $null;"
+        " $x = New-Object Windows.Data.Xml.Dom.XmlDocument; $x.LoadXml($env:CC_TOAST);"
         " $t = New-Object Windows.UI.Notifications.ToastNotification $x;"
         " [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($env:CC_APPID).Show($t)")
 
@@ -677,10 +694,12 @@ class SystemNotifier:
                f'<text>{escape(body)}</text>{img}</binding></visual>'
                f'<audio src="ms-winsoundevent:Notification.IM"/></toast>')
         env = dict(os.environ, CC_TOAST=xml, CC_APPID=self.WIN_APP_ID)
-        subprocess.Popen(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+        result = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
                           "-WindowStyle", "Hidden", "-Command", self.WIN_PS], env=env,
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20,
                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if result.returncode:
+            raise RuntimeError("Windows Toast: " + result.stderr.decode(errors="replace")[:500])
 
 
 @lru_cache(maxsize=32)
@@ -1917,6 +1936,11 @@ def main(page: ft.Page):
 
     def save_appearance():
         store.kv_set("appearance", appearance)
+        if state.get("user"):
+            look = tools_state()["appearance"]
+            look["theme"] = appearance.get("theme", "night")
+            look["accent"] = appearance.get("accent", "blue")
+            save_tools()
 
     apply_theme()
     page.update()
@@ -1954,9 +1978,15 @@ def main(page: ft.Page):
     pending_notes: dict[str, int] = {}
     perm = {"ctrl": None, "asked": False}
 
-    def ask_notification_permission():
-        """Android 13+: спросить разрешение на уведомления (один раз за запуск)."""
-        if page.platform != ft.PagePlatform.ANDROID or fph is None or perm["asked"]:
+    def ask_notification_permission(force=False, after=None):
+        """Request first; test notifications must wait for the result, not race it."""
+        if page.platform != ft.PagePlatform.ANDROID:
+            if after:after()
+            return
+        if fph is None:
+            show_notify("Модуль разрешений не включён в APK", error=True)
+            return
+        if perm["asked"] and not force:
             return
         perm["asked"] = True
 
@@ -1968,7 +1998,12 @@ def main(page: ft.Page):
                     safe_update()
                 st = perm["ctrl"].check_permission(fph.PermissionType.NOTIFICATION, wait_timeout=10)
                 if st != fph.PermissionStatus.GRANTED:
-                    perm["ctrl"].request_permission(fph.PermissionType.NOTIFICATION, wait_timeout=60)
+                    st = perm["ctrl"].request_permission(fph.PermissionType.NOTIFICATION, wait_timeout=60)
+                if st != fph.PermissionStatus.GRANTED:
+                    perm["asked"] = False
+                    show_notify("Разреши уведомления CatChat в настройках телефона", error=True)
+                elif after:
+                    after()
             except Exception:
                 traceback.print_exc()
         threading.Thread(target=run, daemon=True).start()
@@ -2180,6 +2215,404 @@ def main(page: ft.Page):
 
     tools_cache = {"owner": None, "value": None}
 
+    personal_timer = {"timer": None, "busy": False}
+    personal_lock = threading.RLock()
+
+    def personal_changed():
+        if not state.get("identity") or not state.get("user"):
+            return
+        with personal_lock:
+            t = tools_state()
+            device = store.kv_get("personal_device")
+            if not device:
+                device = uuid.uuid4().hex
+                store.kv_set("personal_device", device)
+            if not ps.capture(t, device):
+                return
+            if personal_timer["timer"]:
+                personal_timer["timer"].cancel()
+            owner = me()
+            def publish():
+                if not state.get("user") or me() != owner:
+                    return
+                try:
+                    with personal_lock:
+                        state["user"]["personal"] = ps.seal(tools_state(), state["identity"])
+                        store.kv_set("tools_v1_" + owner, tools_state())
+                    publish_profile()
+                except Exception as ex:
+                    print("[personal-sync]", type(ex).__name__)
+                    show_notify("Личные настройки сохранены здесь; синхронизация пока недоступна", error=True)
+            personal_timer["timer"] = threading.Timer(1.2, publish)
+            personal_timer["timer"].daemon = True
+            personal_timer["timer"].start()
+
+    def receive_personal(blob):
+        if not blob:
+            return
+        with personal_lock:
+            t = tools_state()
+            remote = ps.unseal(blob, state["identity"])
+            changed = ps.merge(t, remote)
+            store.kv_set("tools_v1_" + me(), t)
+            # Re-publish only when we really have additional local records, not on echoes.
+            union = t.get("_sync", {}).get("records", {})
+            if union != remote["records"]:
+                state["user"]["personal"] = ps.seal(t, state["identity"])
+                owner = me()
+                def republish():
+                    if state.get("user") and me() == owner:
+                        publish_profile()
+                timer = threading.Timer(1.2, republish)
+                timer.daemon = True
+                timer.start()
+            if changed:
+                look = t.get("appearance", {})
+                if look.get("theme") in ("night", "light"):
+                    appearance["theme"] = look["theme"]
+                    store.kv_set("appearance", appearance)
+                    apply_theme()
+                if look.get("accent") in ACCENTS or look.get("accent") == "default":
+                    appearance["accent"] = "green" if look["accent"] == "default" else look["accent"]
+                    store.kv_set("appearance", appearance)
+                    apply_theme()
+                refresh_chats_list()
+                if state.get("screen") == "chat" and state.get("active_peer"):
+                    render_chat_room(state["active_peer"])
+                safe_update()
+
+    def pin_state(peer):
+        return store.kv_get("pins_v1_" + peer, {})
+
+    def set_pin(mid):
+        m = store.get_message(mid)
+        if not m:
+            return
+        g = group_of(m["peer"])
+        if g and g["owner"] != me():
+            show_notify("В группе закрепляет только владелец", error=True)
+            return
+        pins = pin_state(m["peer"])
+        enabled = not pins.get(mid, {}).get("enabled")
+        stamp = [int(time.time()), uuid.uuid4().hex]
+        extras.pin_change(pins, mid, enabled, stamp)
+        store.kv_set("pins_v1_" + m["peer"], pins)
+        send_control(m["peer"], "feature", dict(action="pin", ref=mid, enabled=enabled), control_id=stamp[1], control_ts=stamp[0])
+        show_notify("Сообщение закреплено" if enabled else "Закрепление снято")
+
+    def show_pins(peer):
+        rows = [store.get_message(mid) for mid, record in pin_state(peer).items() if record.get("enabled")]
+        rows = [m for m in rows if m and m["peer"] == peer]
+        def jump(m):
+            close_dialog()
+            scroll_to_message(m["id"])
+        open_dialog(ft.AlertDialog(title=ft.Text("Закреплённые сообщения"), content=ft.Column([
+            ft.TextButton(msg_preview(m)[:100], on_click=lambda e, m=m: jump(m)) for m in rows
+        ] or [ft.Text("Пока пусто")], tight=True, scroll=ft.ScrollMode.AUTO, width=330),
+            actions=[ft.TextButton("Закрыть", on_click=lambda e: close_dialog())]))
+
+    def receive_feature(sender, peer, meta, env):
+        ref = meta.get("ref")
+        if not valid_msg_id(ref):
+            return
+        m = store.get_message(ref)
+        if not m or m["peer"] != peer:
+            return
+        if meta.get("action") == "vote":
+            poll = (m.get("meta") or {}).get("poll")
+            if extras.apply_vote(poll, sender, meta.get("option"), [int(env["ts"]), env["id"]]):
+                store.run("UPDATE messages SET meta=? WHERE id=?", (json.dumps(m["meta"], ensure_ascii=False), ref))
+                rebuild_bubble(ref)
+        elif meta.get("action") == "pin":
+            g = group_of(peer)
+            if g and g["owner"] != sender:
+                return
+            pins = pin_state(peer)
+            # The signed envelope supplies the clock; never trust an arbitrary future payload stamp.
+            if extras.pin_change(pins, ref, meta.get("enabled") is True, [int(env["ts"]), env["id"]]):
+                store.kv_set("pins_v1_" + peer, pins)
+
+    def vote_poll(mid, option):
+        m = store.get_message(mid)
+        if not m:
+            return
+        poll = (m.get("meta") or {}).get("poll")
+        stamp = [int(time.time()), uuid.uuid4().hex]
+        if extras.apply_vote(poll, me(), option, stamp):
+            store.run("UPDATE messages SET meta=? WHERE id=?", (json.dumps(m["meta"], ensure_ascii=False), mid))
+            send_control(m["peer"], "feature", dict(action="vote", ref=mid, option=option), control_id=stamp[1], control_ts=stamp[0])
+            rebuild_bubble(mid)
+
+    def poll_widget(m, fg):
+        poll = m["meta"]["poll"]
+        votes = poll.get("votes", {})
+        counts = [sum(v.get("option") == i for v in votes.values()) for i in range(len(poll["options"]))]
+        return ft.Column([ft.Text(poll["question"], color=fg, weight=ft.FontWeight.BOLD, size=16),
+            ft.Text("Зашифрованный опрос · не анонимный", size=10, color=fg),
+            *[ft.OutlinedButton(f"{option} · {counts[i]}", on_click=lambda e, i=i: vote_poll(m["id"], i))
+              for i, option in enumerate(poll["options"])]], spacing=6, tight=True)
+
+    def create_poll(peer):
+        if not is_group(peer):
+            show_notify("Опросы доступны в группах", error=True)
+            return
+        question = text_field(label="Вопрос", max_length=200)
+        options = text_field(label="Варианты, каждый с новой строки (2–10)", multiline=True, min_lines=3, max_lines=8, max_length=1000)
+        def send(e):
+            poll = dict(question=(question.value or "").strip(), options=[x.strip() for x in (options.value or "").splitlines() if x.strip()])
+            if not extras.metadata(dict(poll=poll), time.time()).get("poll"):
+                show_notify("Нужны вопрос и 2–10 вариантов до 100 символов", error=True)
+                return
+            if send_outgoing(peer, "text", text="Опрос: " + poll["question"], meta=dict(poll=poll)):
+                close_dialog()
+        open_dialog(ft.AlertDialog(title=ft.Text("Опрос в группе"), content=ft.Column([question, options], tight=True, width=340),
+            actions=[ft.TextButton("Отмена", on_click=lambda e: close_dialog()), ft.TextButton("Отправить", on_click=send)]))
+
+    def schedule_message(peer):
+        text = text_field(label="Сообщение", multiline=True, max_length=10000, value=(chat_view.get("input").value or "") if chat_view.get("input") else "")
+        when = text_field(label="Местное время: ГГГГ-ММ-ДД ЧЧ:ММ", value=datetime.fromtimestamp(time.time()+3600).strftime("%Y-%m-%d %H:%M"))
+        def add(e):
+            try:
+                at = datetime.strptime(when.value, "%Y-%m-%d %H:%M").timestamp()
+                if at <= time.time() or not (text.value or "").strip():
+                    raise ValueError()
+            except ValueError:
+                show_notify("Укажи будущую дату и текст", error=True)
+                return
+            jobs = store.kv_get("schedule_" + me(), [])
+            jobs.append(dict(id=uuid.uuid4().hex, peer=peer, text=text.value, at=at))
+            store.kv_set("schedule_" + me(), jobs)
+            close_dialog()
+            show_notify("Запланировано. Отправится, когда это устройство запущено и подключено.")
+        jobs = store.kv_get("schedule_" + me(), [])
+        def cancel(mid):
+            store.kv_set("schedule_" + me(), [j for j in store.kv_get("schedule_" + me(), []) if j["id"] != mid])
+            close_dialog()
+            schedule_message(peer)
+        open_dialog(ft.AlertDialog(title=ft.Text("Отложенная отправка"), content=ft.Column([
+            text, when, ft.Text("Очередь только на этом устройстве. После закрытия отправка задержится до следующего запуска.", size=11),
+            *[ft.TextButton(datetime.fromtimestamp(j["at"]).strftime("%d.%m %H:%M") + " · " + j["text"][:35] + " · Отменить",
+                on_click=lambda e, mid=j["id"]: cancel(mid)) for j in jobs if j["peer"] == peer]
+        ], tight=True, scroll=ft.ScrollMode.AUTO, width=350), actions=[ft.TextButton("Закрыть", on_click=lambda e: close_dialog()), ft.TextButton("Запланировать", on_click=add)]))
+
+    def extra_settings(peer):
+        opt = tools_options(peer)
+        ttl = ft.Dropdown(label="Удалять новые сообщения через", value=str(opt.get("ttl", 0)), options=[
+            ft.dropdown.Option(str(n), label) for n, label in [(0, "Не удалять"), (60, "1 минуту"), (3600, "1 час"), (86400, "24 часа"), (604800, "7 дней")]])
+        q = tools_state().get("quiet", {})
+        enabled = ft.Checkbox(label="Тихие часы", value=bool(q.get("enabled")))
+        start = text_field(label="С ЧЧ:ММ", value=f"{q.get('start',1320)//60:02}:{q.get('start',1320)%60:02}")
+        end = text_field(label="До ЧЧ:ММ", value=f"{q.get('end',480)//60:02}:{q.get('end',480)%60:02}")
+        def apply(e):
+            try:
+                def minute(field):
+                    value = datetime.strptime(field.value, "%H:%M")
+                    return value.hour*60+value.minute
+                tools_state()["quiet"] = dict(enabled=bool(enabled.value), start=minute(start), end=minute(end))
+                opt["ttl"] = int(ttl.value)
+            except ValueError:
+                show_notify("Время: ЧЧ:ММ", error=True)
+                return
+            save_tools()
+            close_dialog()
+        open_dialog(ft.AlertDialog(title=ft.Text("Тишина и исчезновение"), content=ft.Column([
+            ttl, ft.Text("Срок отсчитывается от отправки. Старые клиенты, экспорт и скриншоты могут сохранить копии. Удаление с чужих устройств не гарантируется.", size=12),
+            enabled, start, end], tight=True, width=350), actions=[ft.TextButton("Отмена", on_click=lambda e: close_dialog()), ft.TextButton("Сохранить", on_click=apply)]))
+
+    def verify_qr(peer):
+        if is_group(peer):
+            show_notify("Выбери отдельного участника группы", error=True)
+            return
+        contact = store.get_contact(peer)
+        own = dict(username=me(), enc_pub=state["identity"]["enc_pub"], sign_pub=state["identity"]["sign_pub"])
+        if not contact:
+            return
+        code = ps.verification_payload(own, dict(username=peer, enc_pub=contact["enc_pub"], sign_pub=contact["sign_pub"]))
+        import qrcode
+        qr = qrcode.make(code);buf = io.BytesIO();qr.save(buf, format="PNG")
+        scanned = text_field(label="Вставить содержимое QR с другого устройства", max_length=90)
+        result = ft.Text(size=13)
+        def check(e):
+            match = hmac.compare_digest((scanned.value or "").strip(), code)
+            result.value = "Ключи совпадают" if match else "Ключи НЕ совпадают — не доверяй контакту"
+            result.color = "#66BB6A" if match else "#EF5350"
+            safe_update()
+        open_dialog(ft.AlertDialog(title=ft.Text("Проверка ключей по QR"), content=ft.Column([
+            ft.Image(src_base64=b64e(buf.getvalue()), width=240, height=240),
+            ft.Text("Покажи код контакту по доверенному каналу. Считай его QR камерой/сканером телефона и вставь результат здесь; одинаковый код подтверждает обе пары ключей, но не личность без доверенного канала.", size=11),
+            ft.TextButton("Копировать код", on_click=lambda e: page.set_clipboard(code)), scanned, result], tight=True, scroll=ft.ScrollMode.AUTO, width=350),
+            actions=[ft.TextButton("Закрыть", on_click=lambda e: close_dialog()), ft.TextButton("Сравнить", on_click=check)]))
+
+    def edit_chat_note(peer):
+        opt = tools_options(peer)
+        alias = text_field(label="Название для меня", value=opt.get("alias", ""), max_length=80)
+        folder = text_field(label="Папка", value=opt.get("folder", ""), max_length=40)
+        note = text_field(label="Личная заметка", value=opt.get("note", ""), multiline=True, min_lines=3, max_lines=5, max_length=4000)
+        def save(e):
+            opt.update(alias=(alias.value or "").strip(), folder=(folder.value or "").strip(), note=note.value or "")
+            save_tools()
+            close_dialog()
+            if chat_view.get("name_lbl") is not None and chat_view.get("peer") == peer:
+                chat_view["name_lbl"].value = display_name(peer)
+            refresh_chats_list()
+            safe_update()
+        open_dialog(ft.AlertDialog(title=ft.Text("Заметка к чату"), content=ft.Container(width=340,
+            content=ft.Column([alias, folder, note], tight=True, spacing=16, scroll=ft.ScrollMode.AUTO)),
+            actions=[ft.TextButton("Отмена", on_click=lambda e: close_dialog()), ft.TextButton("Сохранить", on_click=save)]))
+
+    def toggle_chat_mute(peer):
+        opt = tools_options(peer)
+        opt["muted"] = not opt.get("muted")
+        save_tools()
+        show_notify("Уведомления выключены для этого чата" if opt["muted"] else "Уведомления включены")
+
+    def media_library(peer):
+        query = text_field(hint_text="Поиск по тексту или файлу", text_size=14)
+        kind = ft.Dropdown(label="Раздел", value="image", text_size=14, options=[ft.dropdown.Option(k,label) for k,label in
+            [("image","Фото"),("video","Видео"),("voice","Голосовые"),("file","Файлы"),("links","Ссылки"),("bookmarks","Избранное"),("all","Вся история")]])
+        results = ft.Column(spacing=6, scroll=ft.ScrollMode.AUTO, expand=True)
+        rows = [store._decode(r) for r in store.all("SELECT * FROM messages WHERE peer=? ORDER BY ts DESC,id DESC", (peer,))]
+        def jump(mid):
+            close_dialog()
+            scroll_to_message(mid)
+        def fill(e=None):
+            matches = ct.filter_messages(rows, tools_state(), query.value or "", kind.value)
+            results.controls = [ft.ListTile(title=ft.Text((m.get("text") or m.get("filename") or msg_preview(m))[:120], max_lines=2, overflow=ft.TextOverflow.ELLIPSIS),
+                subtitle=ft.Text(fmt_day(m["ts"]) + " · " + display_name(m["sender"]), size=11),
+                leading=ft.Icon(ft.Icons.INSERT_DRIVE_FILE_OUTLINED if m["type"] == "file" else ft.Icons.CHAT_BUBBLE_OUTLINE),
+                on_click=lambda e, mid=m["id"]: jump(mid)) for m in matches[:150]] or [ft.Text("Здесь пока пусто", color=T["muted"])]
+            safe_update()
+        query.on_change = fill
+        kind.on_change = fill
+        open_dialog(ft.AlertDialog(title=ft.Text("Медиа и файлы"), content=ft.Container(width=370,
+            height=min(480,max(260,(page.height or 750)-220)), content=ft.Column([query,kind,results], spacing=14)),
+            actions=[ft.TextButton("Закрыть", on_click=lambda e: close_dialog())]))
+        fill()
+
+    def advanced_menu(peer):
+        def go(fn):
+            close_dialog()
+            fn(peer)
+        open_dialog(ft.AlertDialog(title=ft.Text("Возможности чата"), content=ft.Column([
+            ft.TextButton(label, on_click=lambda e, fn=fn: go(fn)) for label, fn in [
+                ("Закреплённые сообщения", show_pins), ("Создать опрос", create_poll), ("Отложить сообщение", schedule_message),
+                ("Тихие часы и исчезающие сообщения", extra_settings), ("QR-проверка ключей", verify_qr), ("Видеокружочек", record_circle)]
+        ], tight=True, width=310), actions=[ft.TextButton("Закрыть", on_click=lambda e: close_dialog())]))
+
+    circle_session = {"recorder": None, "closed": None}
+
+    def record_circle(peer):
+        if page.platform != ft.PagePlatform.ANDROID:
+            def picked(path, name):
+                with open(path, 'rb') as source:
+                    data = source.read(600001)
+                if len(data)>600000:
+                    show_notify("Кружочек должен быть до 600 КБ", error=True)
+                    return
+                confirm("Отправить видеокружочек?", "Видео будет показано в круглой рамке. Держи лицо в центре.",
+                    lambda: send_outgoing(peer, "video", filename=safe_filename(name), data=data, meta=dict(circle=True)), danger=False, yes_text="Отправить")
+            pick_file(picked, "video")
+            return
+        if circle_session["recorder"]:
+            return
+        from android_circle import CircleRecorder
+        status = ft.Text("Разреши камеру и микрофон. Запись до 40 секунд, лицо держи по центру.", size=13)
+        done = ft.TextButton("Остановить и посмотреть", disabled=True)
+        session = CircleRecorder()
+        circle_session["recorder"] = session
+        closed = threading.Event()
+        circle_session["closed"] = closed
+        def cancel(e=None):
+            closed.set();session.stop(cancel=True);circle_session["recorder"] = None;close_dialog()
+        def stop(e=None):
+            if closed.is_set():
+                return
+            closed.set()
+            path = session.stop()
+            circle_session["recorder"] = None
+            close_dialog()
+            if not path:
+                show_notify("Запись не получилась или превысила лимит. Попробуй короче.", error=True)
+                return
+            preview = video_widget(path, 250, 250)
+            def discard():
+                try:os.remove(path)
+                except OSError:pass
+            def send(e):
+                with open(path, "rb") as f:data=f.read(600001)
+                if send_outgoing(peer, "video", filename="circle.mp4", data=data, meta=dict(circle=True)):
+                    close_dialog();discard()
+            dlg = ft.AlertDialog(title=ft.Text("Видеокружочек — предпросмотр"), content=ft.Column([
+                ft.Container(preview, border_radius=999, clip_behavior=ft.ClipBehavior.ANTI_ALIAS) if preview else ft.Text("Предпросмотр недоступен"),
+                ft.Text("Ничего не отправлено до подтверждения.", size=12)], tight=True, width=280),
+                actions=[ft.TextButton("Удалить", on_click=lambda e: (discard(),close_dialog())), ft.TextButton("Отправить", on_click=send)])
+            open_dialog(dlg)
+        done.on_click = stop
+        dialog = ft.AlertDialog(modal=True, title=ft.Text("Запись кружочка"), content=ft.Column([
+            ft.Icon(ft.Icons.VIDEOCAM, size=90), status], tight=True, width=310), actions=[ft.TextButton("Отмена", on_click=cancel),done])
+        open_dialog(dialog)
+        def work():
+            try:
+                if fph is None:raise RuntimeError("Нет модуля разрешений")
+                handler = perm.get("ctrl")
+                if handler is None:
+                    handler=fph.PermissionHandler();perm["ctrl"]=handler;page.overlay.append(handler);safe_update()
+                for permission in (fph.PermissionType.CAMERA, fph.PermissionType.MICROPHONE):
+                    if handler.request_permission(permission, wait_timeout=60)!=fph.PermissionStatus.GRANTED:
+                        raise RuntimeError("Нет разрешения камеры или микрофона")
+                if closed.is_set():return
+                path=abs_path(f"{CACHE_REL}/circle_record_{uuid.uuid4().hex}.mp4")
+                session.start(path)
+                if closed.is_set():
+                    session.stop(cancel=True)
+                    return
+                done.disabled=False
+                for i in range(39):
+                    if closed.wait(1):return
+                    status.value=f"● Запись {i+1} / 40 с. Предпросмотр будет после остановки.";safe_update()
+                stop()
+            except Exception as ex:
+                session.stop(cancel=True);circle_session["recorder"]=None
+                status.value="Не удалось начать запись: "+str(ex);done.disabled=True;safe_update()
+        page.run_thread(work)
+
+    def next_tick():
+        if not state.get("user") or not state.get("identity"):
+            return
+        now = time.time()
+        for row in store.all("SELECT id,meta FROM messages WHERE meta LIKE '%expires_at%'"):
+            try:
+                if extras.expired(json.loads(row["meta"]), now):
+                    remove_message_local(row["id"])
+            except (ValueError, TypeError):pass
+        if state.get("net") != "online" or blocked_reason():
+            return
+        jobs = store.kv_get("schedule_" + me(), [])
+        kept=[]
+        for job in jobs:
+            if job["at"]<=now and (store.has_message(job["id"]) or send_outgoing(job["peer"], "text", text=job["text"], message_id=job["id"])):
+                continue
+            kept.append(job)
+        if kept != jobs:
+            store.kv_set("schedule_" + me(), kept)
+
+    def back_inside(e=None):
+        if circle_session["recorder"]:
+            if circle_session.get("closed"):circle_session["closed"].set()
+            circle_session["recorder"].stop(cancel=True)
+            circle_session["recorder"] = None
+        if dialogs:
+            close_dialog()
+        elif layer["ctrl"] is not None:
+            close_layer()
+        elif state.get("screen") == "chat":
+            stash_native_draft();render_chats_list()
+        elif state.get("screen") not in ("chats", "auth"):
+            render_chats_list() if state.get("user") else render_auth_screen()
+        elif page.views:
+            page.views[-1].confirm_pop(True)
+
+
     def tools_state():
         owner = state["user"]["username"] if state.get("user") else ""
         if tools_cache["owner"] != owner or tools_cache["value"] is None:
@@ -2191,6 +2624,7 @@ def main(page: ft.Page):
 
     def save_tools():
         if state.get("user"):
+            personal_changed()
             store.kv_set("tools_v1_" + me(), tools_state())
 
     def stash_native_draft():
@@ -2397,7 +2831,7 @@ def main(page: ft.Page):
         tabs = ft.Tabs(tabs=[ft.Tab(text="Чаты", content=organization), ft.Tab(text="Медиа и поиск", content=search),
                             ft.Tab(text="Вид и ответы", content=look)], selected_index=0, expand=True)
         open_dialog(ft.AlertDialog(title=ft.Text("Пространство чата" if peer else "Мои чаты"),
-            content=ft.Container(content=ft.Column([ft.Text("Личные настройки — только на этом устройстве.", size=12, color=T["muted"]), tabs], expand=True),
+            content=ft.Container(content=ft.Column([ft.Text("Личные настройки синхронизируются зашифрованно.", size=12, color=T["muted"]), tabs], expand=True),
                                  width=min(700, (page.width or 420)-48), height=min(620, max(280, (page.height or 750)-170))),
             actions=[ft.TextButton("Закрыть", on_click=lambda e: close_dialog())]))
         find()
@@ -2986,7 +3420,15 @@ def main(page: ft.Page):
 
     def apply_own_profile(profile):
         u, ident = state.get("user"), state.get("identity")
-        if not u or not ident or not own_profile_is_current(profile, u, ident):
+        if not u or not ident:
+            return False
+        if own_profile_is_current(profile, dict(u, profile_rev=0, profile_ts=0), ident) and profile.get("personal"):
+            try:
+                receive_personal(profile["personal"])
+                u["personal"] = ps.seal(tools_state(), ident)
+            except Exception:
+                show_notify("Не удалось проверить личные настройки с другого устройства", error=True)
+        if not own_profile_is_current(profile, u, ident):
             return False
         old = u.get("avatar_path")
         avatar = store_contact_avatar(me(), profile.get("avatar_b64"), old) if profile.get("avatar_b64") else None
@@ -3082,7 +3524,7 @@ def main(page: ft.Page):
 
     def system_notify(peer, title, body, sender=None, force=False):
         """Системное уведомление (шторка / «тост»). Внутри приложения полосок снизу больше не показываем."""
-        if notifier is None or not prefs.get("notify", True) or tools_options(peer).get("muted"):
+        if notifier is None or not prefs.get("notify", True) or tools_options(peer).get("muted") or ps.quiet_now(tools_state().get("quiet")):
             return
         if app_state["fg"] and not force:
             if state["screen"] == "chat" and state["active_peer"] == peer:
@@ -3250,6 +3692,14 @@ def main(page: ft.Page):
         elif mtype == "group":
             return
 
+        if mtype == "feature":
+            receive_feature(sender, peer, meta, env)
+            send_ack(sender, msg_id, "delivered")
+            return
+        safe_extra = extras.metadata(meta, env["ts"])
+        if extras.expired(safe_extra, time.time()):
+            send_ack(sender, msg_id, "delivered")
+            return
         # --- служебные пакеты
         if mtype in ("edit", "del", "react"):
             send_ack(sender, msg_id, "delivered")
@@ -3299,7 +3749,7 @@ def main(page: ft.Page):
         else:
             filename = safe_filename(meta.get("filename"))
             file_path = cache_write(f"{msg_id}_{filename}", data)
-        keep = {}
+        keep = safe_extra
         if isinstance(meta.get("reply"), dict):
             r = meta["reply"]
             keep["reply"] = {"id": str(r.get("id", ""))[:64], "sender": str(r.get("sender", ""))[:32],
@@ -3463,15 +3913,16 @@ def main(page: ft.Page):
 
     def outbox_loop():
         while True:
-            time.sleep(30)
+            time.sleep(5)
             try:
+                next_tick()
                 flush_outbox()
             except Exception:
                 traceback.print_exc()
 
     threading.Thread(target=outbox_loop, daemon=True).start()
 
-    def send_outgoing(peer, mtype, text=None, filename=None, data=b"", meta=None):
+    def send_outgoing(peer, mtype, text=None, filename=None, data=b"", meta=None, message_id=None):
         if not is_group(peer) and is_banned(peer):
             show_notify("Пользователь заблокирован администратором", error=True)
             return False
@@ -3485,9 +3936,14 @@ def main(page: ft.Page):
         if not recipients:
             show_notify("В группе пока нет других участников — добавь кого-нибудь", error=True)
             return False
-        msg_id = uuid.uuid4().hex
+        msg_id = message_id or uuid.uuid4().hex
         now = time.time()
         meta = {k: v for k, v in (meta or {}).items() if v}
+        ttl = tools_options(peer).get("ttl", 0)
+        if ttl in extras.TTLS and ttl:
+            meta["ttl"] = ttl
+        safe_meta = extras.metadata(meta, now)
+        meta.update(safe_meta)
         if is_group(peer):
             meta["group"] = peer[1:]
         frame_meta = dict(meta)
@@ -3523,7 +3979,7 @@ def main(page: ft.Page):
             page.run_thread(lambda: [deliver(msg_id, r, mtype, frame, now) for r in recipients])
         return True
 
-    def send_control(peer, ctype, meta, recipients=None):
+    def send_control(peer, ctype, meta, recipients=None, control_id=None, control_ts=None):
         """Служебный пакет (правка, удаление, реакция, группа) — тоже через outbox, чтобы точно дошёл."""
         recipients = recipients if recipients is not None else (peer_recipients(peer) or [])
         if not recipients:
@@ -3531,8 +3987,8 @@ def main(page: ft.Page):
         meta = dict(meta)
         if is_group(peer):
             meta["group"] = peer[1:]
-        msg_id = uuid.uuid4().hex
-        now = time.time()
+        msg_id = control_id or uuid.uuid4().hex
+        now = control_ts if control_ts is not None else time.time()
         frame = pack_frame(meta)
         for r in recipients:
             store.outbox_add(msg_id, r, ctype, b64e(frame), now)
@@ -3785,6 +4241,17 @@ def main(page: ft.Page):
                         r, gif=g, title=display_name(m["sender"]), subtitle=fmt_day(m["ts"]) + ", " + fmt_time(m["ts"])))
             else:
                 content_widget = ft.Text("[изображение удалено]", size=13, color=meta_color, italic=True)
+        elif mtype == "video" and (m.get("meta") or {}).get("circle"):
+            player = video_widget(m.get("file_path"), 220, 220)
+            if player and ftv:
+                player.content.autoplay = False
+                player.content.fit = ft.BoxFit.COVER
+                player.border_radius = 999
+                content_widget = player
+            else:
+                content_widget = ft.Container(ft.Icon(ft.Icons.PLAY_CIRCLE_OUTLINE, size=80, color=fg),
+                    width=190, height=190, border_radius=999, bgcolor=T["accent"],
+                    alignment=ft.alignment.center, on_click=lambda e: open_video(m.get("file_path")))
         elif mtype == "video":
             vname = m.get("filename") or "video.mp4"
             content_widget = ft.Container(
@@ -3828,6 +4295,8 @@ def main(page: ft.Page):
             if big and prefs.get("animated_emoji", True) and not tools_state()["appearance"].get("reduceMotion"):
                 content_widget = AnimatedEmoji(content_widget)
 
+        if (m.get("meta") or {}).get("poll"):
+            content_widget = poll_widget(m, fg)
         top = []
         if is_group(m["peer"]) and not is_me:  # в группе подписываем автора входящих
             ga, _ = AVATAR_GRADIENTS[int(hashlib.md5(m["sender"].encode()).hexdigest()[:4], 16) % len(AVATAR_GRADIENTS)]
@@ -3989,13 +4458,24 @@ def main(page: ft.Page):
                              border_radius=2)
         lbl = ft.Text(fmt_duration(meta.get("dur", 0)), size=11, color=meta_color)
         chat_view.setdefault("voice_ui", {})[m["id"]] = (icon, bar, lbl, meta.get("dur", 0))
+        speed = ft.TextButton(f"{tools_state().get('voice_rate', 1)}×", on_click=lambda e: cycle_voice_rate(e))
         return ft.Row([
             ft.Container(content=icon, width=44, height=44, border_radius=22, bgcolor=T["accent"],
                          alignment=ft.alignment.center, ink=True, on_click=lambda e: toggle_voice(m["id"]),
                          tooltip="Слушать"),
             ft.Column([ft.Row([ft.Icon(ft.Icons.MIC_ROUNDED, size=14, color=meta_color), bar], spacing=4, tight=True),
-                       lbl], spacing=4, tight=True),
+                       lbl], spacing=4, tight=True), speed,
         ], spacing=10, tight=True)
+
+    def cycle_voice_rate(e):
+        t = tools_state()
+        rates = [1, 1.5, 2]
+        t["voice_rate"] = rates[(rates.index(t.get("voice_rate", 1)) + 1) % 3]
+        e.control.text = str(t["voice_rate"]) + "×"
+        if voice.get("ctrl"):
+            voice["ctrl"].playback_rate = t["voice_rate"]
+        store.kv_set("tools_v1_" + me(), t)
+        safe_update()
 
     def voice_ui_update(pos_ms=None):
         ui_ = chat_view.get("voice_ui", {}).get(voice["id"])
@@ -4055,17 +4535,25 @@ def main(page: ft.Page):
             voice["state"] = st
             voice_ui_update()
             if st == "completed":
+                tools_state().setdefault("voice_positions", {}).pop(msg_id, None)
+                store.kv_set("tools_v1_" + me(), tools_state())
                 stop_voice()
 
         def on_pos(e):
-            voice_ui_update(getattr(e, "position", None) or int(e.data or 0))
+            pos = getattr(e, "position", None) or int(e.data or 0)
+            tools_state().setdefault("voice_positions", {})[msg_id] = pos
+            store.kv_set("tools_v1_" + me(), tools_state())
+            voice_ui_update(pos)
 
         def on_dur(e):
             voice["dur"] = getattr(e, "duration", None) or int(e.data or 0)
 
         kw = {"src_base64": file_b64(m["file_path"])} if page.web else {"src": abs_path(m["file_path"])}
-        ctrl = AudioCls(autoplay=True, on_state_changed=on_state, on_position_changed=on_pos,
-                        on_duration_changed=on_dur, **kw)
+        def on_loaded(e):
+            pos = tools_state().get("voice_positions", {}).get(msg_id, 0)
+            if pos:voice["ctrl"].seek(pos)
+        ctrl = AudioCls(autoplay=True, playback_rate=tools_state().get("voice_rate", 1), on_loaded=on_loaded,
+                        on_state_changed=on_state, on_position_changed=on_pos, on_duration_changed=on_dur, **kw)
         voice.update({"id": msg_id, "ctrl": ctrl, "state": "playing", "dur": 0})
         page.overlay.append(ctrl)
         voice_ui_update()
@@ -4128,10 +4616,11 @@ def main(page: ft.Page):
                                          on_click=act(lambda x=em: toggle_reaction(m["id"], x)))
                             for em in REACTIONS], wrap=True, spacing=2, alignment=ft.MainAxisAlignment.CENTER)
         items = [
+            item(ft.Icons.PUSH_PIN_OUTLINED, "Закрепить / открепить для участников", lambda: set_pin(m["id"])),
             item(ft.Icons.STAR_OUTLINE, "Избранное: добавить / убрать", lambda: toggle_message_bookmark(m["id"])),
             item(ft.Icons.INFO_OUTLINE, "Подробности и реакции", lambda: show_message_details(m)),
             item(ft.Icons.FORMAT_QUOTE, "Копировать цитату с автором", lambda: page.set_clipboard(ct.transcript([m], {m["sender"]: display_name(m["sender"])}))),
-            item(ft.Icons.TUNE_ROUNDED, "Выбор сообщений и поиск", lambda: open_tools(m["peer"])),
+            item(ft.Icons.TUNE_ROUNDED, "Медиа и поиск", lambda: media_library(m["peer"])),
         ]
         if can_send:
             items.append(item(ft.Icons.REPLY_ROUNDED, "Ответить", lambda: start_reply(m["id"])))
@@ -4511,6 +5000,13 @@ def main(page: ft.Page):
         menu = ft.PopupMenuButton(
             icon=ft.Icons.MORE_VERT, icon_color=T["muted"], tooltip="Ещё",
             items=menu_items + [
+                ft.PopupMenuItem(text="Медиа и файлы", icon=ft.Icons.PERM_MEDIA_OUTLINED, on_click=lambda e: media_library(peer_nick)),
+                ft.PopupMenuItem(text="Закреплённые", icon=ft.Icons.PUSH_PIN_OUTLINED, on_click=lambda e: show_pins(peer_nick)),
+                ft.PopupMenuItem(text="Заметка и папка", icon=ft.Icons.EDIT_NOTE, on_click=lambda e: edit_chat_note(peer_nick)),
+                ft.PopupMenuItem(text="Включить уведомления" if tools_options(peer_nick).get("muted") else "Без уведомлений",
+                    icon=ft.Icons.NOTIFICATIONS_NONE, on_click=lambda e: toggle_chat_mute(peer_nick)),
+                *([ft.PopupMenuItem(text="Создать опрос", icon=ft.Icons.POLL_OUTLINED, on_click=lambda e: create_poll(peer_nick))] if grp and can_send else []),
+                *([ft.PopupMenuItem(text="Отложить сообщение", icon=ft.Icons.SCHEDULE, on_click=lambda e: schedule_message(peer_nick))] if can_send else []),
                 ft.PopupMenuItem(),
                 ft.PopupMenuItem(text="Очистить историю", icon=ft.Icons.CLEANING_SERVICES_OUTLINED,
                                  on_click=lambda e: ask_clear_history(peer_nick)),
@@ -4635,6 +5131,7 @@ def main(page: ft.Page):
                     icon_btn(ft.Icons.EMOJI_EMOTIONS_OUTLINED, toggle_panel, "Эмодзи и GIF"),
                     msg_input,
                     attach,
+                    icon_btn(ft.Icons.VIDEOCAM_OUTLINED, lambda e: record_circle(peer_nick), "Записать кружочек"),
                     icon_btn(ft.Icons.MIC_NONE_ROUNDED, start_rec, f"Голосовое (до {VOICE_MAX_SEC // 60} мин)")
                     if voice_ok else ft.Container(),
                 ], spacing=0, vertical_alignment=ft.CrossAxisAlignment.END),
@@ -4645,7 +5142,7 @@ def main(page: ft.Page):
                          ink=True),
         ], spacing=8, vertical_alignment=ft.CrossAxisAlignment.END)
         if can_send:
-            composer_body = [ft.TextButton("Пространство чата", on_click=lambda e: open_tools(peer_nick)), jump_button, emoji_panel, mode_bar, input_row, rec_row, draft_count]
+            composer_body = [jump_button, emoji_panel, mode_bar, input_row, rec_row]
         else:
             composer_body = [jump_button, ft.Container(content=ft.Text("Ты больше не участник этой группы", color=T["muted"],
                                                           text_align=ft.TextAlign.CENTER), padding=12,
@@ -4662,7 +5159,14 @@ def main(page: ft.Page):
                                 ft.Text("Ключ собеседника изменился — нажми 🔒 и сверь отпечаток", size=12,
                                         color="white", expand=True)], spacing=8),
                 bgcolor="#B71C1C", padding=ft.padding.symmetric(horizontal=12, vertical=8)))
-        parts += [wallpaper_wrap(chat_list), composer]
+        drag = {"edge": False}
+        def drag_start(e):drag["edge"] = getattr(e, "local_x", 999) < 28
+        def drag_end(e):
+            if is_mobile and drag["edge"] and getattr(e, "primary_velocity", 0) > 650:
+                back_inside()
+        area = ft.GestureDetector(content=chat_list, expand=True, on_horizontal_drag_start=drag_start,
+                                  on_horizontal_drag_end=drag_end) if is_mobile else chat_list
+        parts += [wallpaper_wrap(area), composer]
         chat_col = ft.Column(parts, spacing=0, expand=True)
         clear_notes(peer_nick)
         layout["wide"] = is_wide()
@@ -5291,6 +5795,8 @@ def main(page: ft.Page):
              "enc_pub": ident["enc_pub"], "sign_pub": ident["sign_pub"], "key_blob": u["key_blob"],
              "privacy": {"hide_search": bool(u.get("hide_search"))}, "ts": u.get("profile_ts") or int(time.time()),
              "profile_rev": u.get("profile_rev") or 0}
+        if u.get("personal"):
+            p["personal"] = u["personal"]
         if u.get("terms_version"):
             p["terms"] = {"v": u["terms_version"], "ts": u.get("terms_accepted_at")}
         if u.get("bio"):
@@ -5320,6 +5826,10 @@ def main(page: ft.Page):
         return state["user"].get("terms_version") != TERMS_VERSION
 
     def enter_app():
+        if state["user"].get("personal"):
+            try:receive_personal(state["user"]["personal"])
+            except Exception:traceback.print_exc()
+        personal_changed()
         start_mqtt()
         render_chats_list()
         if blocked_reason():
@@ -5537,6 +6047,7 @@ def main(page: ft.Page):
             bgcolor=T["card"], border_radius=18, padding=16, ink=True, on_click=go_sub("profile"))
 
         return [
+            ft.TextButton("Дополнительные настройки чатов", on_click=lambda e: open_tools()),
             profile_card,
             section("Аккаунт", [
                 nav_row(ft.Icons.PERSON_OUTLINE, "Профиль", "Фото, ник, о себе", go_sub("profile"), "#3E8EDE"),
@@ -5588,7 +6099,7 @@ def main(page: ft.Page):
 
     def settings_profile():
         u = state["user"]
-        opened_revision = profile_clock(u)
+        opened_fields = (u.get("name"), u.get("bio"), u.get("avatar_path"))
 
         def handle_avatar(path):
             data = compress_image_bytes(path, max_size=512, quality=82)
@@ -5622,7 +6133,7 @@ def main(page: ft.Page):
         save_btn = primary_button("Сохранить", icon=ft.Icons.CHECK)
 
         def save(e=None):
-            if profile_clock(u) != opened_revision:
+            if (u.get("name"), u.get("bio"), u.get("avatar_path")) != opened_fields:
                 show_notify("Профиль изменён на другом устройстве. Открой настройки заново.", error=True)
                 return
             new_name = (name_field.value or "").strip()
@@ -5636,9 +6147,9 @@ def main(page: ft.Page):
             safe_update()
 
             def go():
-                nonlocal opened_revision
+                nonlocal opened_fields
                 ok = publish_profile()
-                opened_revision = profile_clock(u)
+                opened_fields = (u.get("name"), u.get("bio"), u.get("avatar_path"))
                 show_notify("Профиль сохранён" if ok else "Сохранено локально, сервер не ответил", error=not ok)
                 save_btn.disabled = False
                 safe_update()
@@ -5688,9 +6199,21 @@ def main(page: ft.Page):
         if notifier is None:
             show_notify("В браузере системные уведомления недоступны", error=True)
             return
-        ask_notification_permission()
-        notifier.show("__test__", "CatChat", "Так выглядит уведомление о новом сообщении 🐾",
-                      themed_logo_file(128, T.get("accent") if appearance.get("logo_tint") else None, False))
+        ask_notification_permission(force=True, after=lambda: notifier.show("__test__", "CatChat", "Так выглядит уведомление о новом сообщении",
+                      themed_logo_file(128, T.get("accent") if appearance.get("logo_tint") else None, False)))
+
+    def notification_diagnostics(e=None):
+        def settings(e):
+            if perm.get("ctrl"):
+                perm["ctrl"].open_app_settings()
+            else:
+                ask_notification_permission(force=True)
+        text = "Уведомления доступны только пока процесс CatChat жив. После принудительной остановки Android доставки без push-службы нет. Отключи ограничение батареи для CatChat в системных настройках, если ОС останавливает его в фоне."
+        if notifier:
+            text += "\nПоследняя ошибка: " + (notifier.last_error or "не зафиксирована")
+            text += "\nПоследняя отправка: " + (datetime.fromtimestamp(notifier.last_sent).strftime("%H:%M:%S") if notifier.last_sent else "ещё нет")
+        open_dialog(ft.AlertDialog(title=ft.Text("Диагностика уведомлений"), content=ft.Text(text, selectable=True, width=340),
+            actions=[ft.TextButton("Разрешения ОС", on_click=settings), ft.TextButton("Закрыть", on_click=lambda e: close_dialog())]))
 
     def settings_notifications():
         def toggle(key):
@@ -5713,6 +6236,7 @@ def main(page: ft.Page):
         rows.append(switch_row(ft.Icons.TAB_OUTLINED, "Счётчик в заголовке окна", "(3) CatChat — сколько непрочитанных",
                                prefs.get("title_badge", True), toggle("title_badge"), "#3E8EDE"))
         return [
+            ft.TextButton("Диагностика и разрешения уведомлений", on_click=notification_diagnostics),
             section("Сообщения", rows),
             section("", [nav_row(ft.Icons.PLAY_CIRCLE_OUTLINE, "Проверить уведомление", None, test_notification,
                                  "#2FB67C")]),
@@ -6841,7 +7365,6 @@ def main(page: ft.Page):
                        ft.Row([net_dot, net_label], spacing=6, vertical_alignment=ft.CrossAxisAlignment.CENTER)],
                       spacing=0, expand=True),
             icon_btn(ft.Icons.SEARCH, toggle_search, "Поиск по чатам"),
-            icon_btn(ft.Icons.TUNE_ROUNDED, lambda e: open_tools(), "Мои чаты и поиск"),
             icon_btn(ft.Icons.PALETTE_OUTLINED, lambda e: render_appearance_screen(), "Оформление"),
             icon_btn(ft.Icons.SETTINGS_OUTLINED, lambda e: render_settings_screen(), "Настройки"),
         ])
@@ -6997,9 +7520,9 @@ def main(page: ft.Page):
                 bgcolor=sel_bg if selected else (ft.Colors.with_opacity(0.82, T["card"]) if on_wall else None),
                 ink=is_mobile, animate=ft.Animation(150, ft.AnimationCurve.EASE_OUT),
                 on_click=lambda e, p=peer: render_chat_room(p),
-                on_long_press=lambda e, p=peer: open_tools(p),
+                on_long_press=lambda e, p=peer: edit_chat_note(p),
                 on_hover=hover)
-            return ft.GestureDetector(content=item, on_secondary_tap=lambda e, p=peer: open_tools(p))
+            return ft.GestureDetector(content=item, on_secondary_tap=lambda e, p=peer: edit_chat_note(p))
 
         def fill_list():
             flt = (state.get("chat_filter") or "").strip().lower()
@@ -7750,6 +8273,7 @@ def main(page: ft.Page):
                              "hide_search": bool(existing.get("privacy", {}).get("hide_search")),
                              "avatar_path": avatar, "bio": str(existing.get("bio") or "")[:BIO_MAX],
                              "profile_ts": existing.get("ts", 0), "profile_rev": existing.get("profile_rev", 0),
+                             "personal": existing.get("personal"),
                              "terms_version": (existing.get("terms") or {}).get("v"),
                              "terms_accepted_at": (existing.get("terms") or {}).get("ts")}
             if needs_kdf_upgrade(existing.get("auth")) or needs_kdf_upgrade(existing.get("key_blob")):
@@ -7867,6 +8391,10 @@ def main(page: ft.Page):
                 render_chats_list()
 
     page.on_keyboard_event = on_key
+    if is_mobile and page.views:
+        page.views[-1].can_pop = False
+        page.views[-1].on_confirm_pop = back_inside
+    page.on_view_pop = back_inside
 
     if is_desktop:
         def on_window_event(e):
