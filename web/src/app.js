@@ -1,3 +1,5 @@
+import * as U from "./chat-tools.js";
+import { canApplyProfile } from "./profile-sync.js";
 import * as C from "./crypto.js";
 import { REACTIONS, emojiOnly, emojiMotion } from "./emoji.js";
 import { downloadsHTML } from "./downloads.js";
@@ -215,6 +217,29 @@ function avatar(peer, size = "") {
   const img = p?.avatar_b64;
   return `<span class="avatar color-${hue} ${size}">${img ? `<img src="data:image/jpeg;base64,${esc(img)}" alt="">` : esc(name[0]?.toUpperCase())}</span>`;
 }
+function toolsState() { return S.vault.tools = U.ensureTools(S.vault.tools); }
+function applyToolsLook() {
+  if (!S.vault) return;
+  const t = toolsState(), a = t.appearance, c = U.chatOptions(t, S.peer || "");
+  app.dataset.density = a.density || "normal";
+  app.classList.toggle("tools-hide-avatars", Boolean(a.hideAvatars));
+  app.classList.toggle("tools-focus", Boolean(a.focus));
+  document.documentElement.classList.toggle("tools-reduce-motion", Boolean(a.reduceMotion));
+  app.style.setProperty("--chat-font", (c.font || 16) + "px");
+  app.style.setProperty("--bubble-width", (a.width || 78) + "%");
+}
+function workspace(peer = S.peer) {
+  const t = toolsState(), rows = peer ? messages(peer) : S.vault.messages;
+  const names = Object.fromEntries([S.profile.username, ...S.vault.peers, ...Object.keys(S.vault.contacts)].map(p => [p,name(p)]));
+  U.mountWorkspace({t, peer, rows, names, peers:S.vault.peers, modal, esc, save, mediaURL,
+    refresh:()=>{applyToolsLook();renderList();renderMessages(false);},
+    insert:text=>{if (!$("#draft")) return;$("#draft").value += text;stashDraft();updateDraftCount();},
+    jump:async(mid,p)=>{await openChat(p);if(!mid)return;const all=messages(p),i=all.findIndex(m=>m.id===mid);if(i<0)return;S.historyLimit=Math.max(60,all.length-i+10);renderMessages(false);const el=$(`[data-mid="${mid}"]`),a=$("#message-area");if(el&&a){a.scrollTop+=el.getBoundingClientRect().top-a.getBoundingClientRect().top-40;el.classList.add("message-highlight");}},
+    remove:async ids=>{const set=new Set(ids);S.vault.messages=S.vault.messages.filter(m=>!set.has(m.id));S.vault.outbox=S.vault.outbox.filter(x=>!set.has(x.env.id));t.bookmarks=t.bookmarks.filter(id=>!set.has(id));await save();renderMessages(false);renderList();},
+    download:(filename,text)=>{const url=URL.createObjectURL(new Blob([text],{type:"text/plain;charset=utf-8"}));const a=document.createElement("a");a.href=url;a.download=filename;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}
+  });
+}
+function updateDraftCount(){const node=$("#draft-counter");if(node)node.textContent=`${$("#draft")?.value.length||0} / 10000`;}
 function contact(peer) {
   return peer === S.profile?.username
     ? S.profile
@@ -227,7 +252,7 @@ function contact(peer) {
         ? S.vault.contacts[peer]
         : undefined;
 }
-const name = (peer) => contact(peer)?.name || peer;
+const name = (peer) => (S.vault?.tools?.chats?.[peer]?.alias || contact(peer)?.name || peer);
 const time = (ts) =>
   new Date(ts * 1000).toLocaleTimeString("ru", {
     hour: "2-digit",
@@ -415,13 +440,14 @@ async function getProfile(nick, refresh = false) {
     (old.sign_pub !== profile.sign_pub || old.enc_pub !== profile.enc_pub)
   )
     throw Error("Ключ @" + nick + " изменился. Обмен сообщениями остановлен.");
+  if (old && !canApplyProfile(old, profile)) return old;
   S.vault.contacts[nick] = profile;
   await save();
   return profile;
 }
 function shell() {
   app.className = "messenger";
-  app.innerHTML = `<nav class="rail"><a href="#" class="rail-logo" aria-label="CatChat">${logo()}</a><div class="rail-links">${button("Сообщения", "chat", "rail-btn active", 'id="nav-chats"')}${button("Истории", "sun", "rail-btn", 'id="nav-stories"')}${button("Новая группа", "group", "rail-btn", 'id="nav-group"')}</div><div class="rail-bottom">${button("Настройки", "settings", "rail-btn", 'id="nav-settings"')}<button class="self-avatar" id="my-profile" aria-label="Мой профиль">${avatar(S.profile)}</button></div></nav><aside class="sidebar"><header class="sidebar-head"><div><h1>Сообщения<span id="chat-count"></span></h1><p id="network" class="${S.config.online ? "" : "offline"}">${S.config.online ? "В сети" : "Не в сети"}</p></div>${button("Новый чат", "plus", "new-chat", 'id="new-chat"')}</header><div class="search-box">${icon("search")}<input id="chat-search" placeholder="Поиск в чатах" aria-label="Поиск в чатах"><kbd>⌘ K</kbd></div><div class="story-strip" id="story-strip"></div><div class="list-tabs"><button class="active" data-tab="all">Все чаты <span id="total-count">0</span></button><button data-tab="unread">Непрочитанные <span id="unread-count">0</span></button></div><div class="chat-list" id="chat-list"></div><div class="sidebar-footer">${icon("lock")} Только вы и ваши собеседники <span>✧</span></div></aside><main class="conversation" id="conversation"></main>`;
+  app.innerHTML = `<nav class="rail"><a href="#" class="rail-logo" aria-label="CatChat">${logo()}</a><div class="rail-links">${button("Сообщения", "chat", "rail-btn active", 'id="nav-chats"')}${button("Истории", "sun", "rail-btn", 'id="nav-stories"')}${button("Новая группа", "group", "rail-btn", 'id="nav-group"')}</div><div class="rail-bottom">${button("Настройки", "settings", "rail-btn", 'id="nav-settings"')}<button class="rail-btn" id="nav-tools" title="Пространство" aria-label="Пространство">▦</button><button class="self-avatar" id="my-profile" aria-label="Мой профиль">${avatar(S.profile)}</button></div></nav><aside class="sidebar"><header class="sidebar-head"><div><h1>Сообщения<span id="chat-count"></span></h1><p id="network" class="${S.config.online ? "" : "offline"}">${S.config.online ? "В сети" : "Не в сети"}</p></div>${button("Новый чат", "plus", "new-chat", 'id="new-chat"')}</header><div class="search-box">${icon("search")}<input id="chat-search" placeholder="Поиск в чатах" aria-label="Поиск в чатах"><kbd>⌘ K</kbd></div><div class="story-strip" id="story-strip"></div><div class="list-tabs"><button class="active" data-tab="all">Все чаты <span id="total-count">0</span></button><button data-tab="unread">Непрочитанные <span id="unread-count">0</span></button></div><div class="chat-list" id="chat-list"></div><div class="sidebar-footer">${icon("lock")} Только вы и ваши собеседники <span>✧</span></div></aside><main class="conversation" id="conversation"></main>`;
   $("#new-chat").onclick = newChat;
   $("#nav-group").onclick = newGroup;
   $("#nav-settings").onclick = settings;
@@ -451,6 +477,8 @@ function shell() {
         renderList();
       }),
   );
+  $("#nav-tools").onclick = () => workspace(null);
+  applyToolsLook();
   renderList();
   renderStories();
   renderConversation();
@@ -472,18 +500,18 @@ function renderList() {
   document.title = total
     ? `(${total}) CatChat ${A.APP_VERSION}`
     : `CatChat ${A.APP_VERSION}`;
-  const filtered = peers.filter(
-    (p) =>
-      (name(p) + " " + p).toLowerCase().includes(S.filter.toLowerCase()) &&
-      (S.tab !== "unread" || unread(p)),
-  );
+  const tools = toolsState();
+  const filtered = U.filterChats(peers, tools, Object.fromEntries(peers.map(p=>[p,name(p)])),
+    Object.fromEntries(peers.map(p=>[p,unread(p)])), Object.fromEntries(peers.map(p=>[p,messages(p).at(-1)?.ts||0])),
+    {query:S.filter,mode:S.tab === "unread" ? "unread" : tools.mode || "all",folder:tools.folder||"",sort:tools.sort||"recent"});
   const listHTML =
     filtered
       .map((peer) => {
         const m = messages(peer).at(-1),
-          n = unread(peer),
+          n = Math.max(unread(peer), Number(Boolean(U.chatOptions(tools,peer).unread))),
           banned = directMqtt && A.isBanned(directMqtt.adminConfig, peer);
-        return `<button class="chat-item ${peer === S.peer ? "selected" : ""}" data-peer="${esc(peer)}">${avatar(peer)}<span class="chat-info"><span class="chat-top"><strong>${esc(name(peer))}</strong><time>${m ? time(m.ts) : ""}</time></span><span class="chat-bottom"><span>${m?.from === S.profile.username ? '<span class="ticks">✓✓</span> ' : ""}${esc(banned ? "Заблокирован администратором" : preview(m))}</span>${n ? `<b class="badge">${n}</b>` : ""}</span></span></button>`;
+        const opt=U.chatOptions(tools,peer);
+        return `<button class="chat-item ${peer === S.peer ? "selected" : ""}" style="--chat-tag:${/^#[a-f0-9]{6}$/i.test(opt.color||'')?opt.color:'transparent'}" data-peer="${esc(peer)}">${avatar(peer)}<span class="chat-info"><span class="chat-top"><strong>${opt.pinned?'⌁ ':''}${opt.favorite?'☆ ':''}${esc(name(peer))}${opt.muted?' · ◌':''}</strong><time>${m ? time(m.ts) : ""}</time></span><span class="chat-bottom"><span>${m?.from === S.profile.username ? '<span class="ticks">✓✓</span> ' : ""}${esc(banned ? "Заблокирован администратором" : preview(m))}</span>${n ? `<b class="badge">${n}</b>` : ""}</span></span></button>`;
       })
       .join("") ||
     `<div class="list-empty">${icon(S.filter ? "search" : "chat")}<h3>${S.filter ? "Ничего не найдено" : S.tab === "unread" ? "Всё прочитано" : "Здесь начнутся разговоры"}</h3><p>${S.filter ? "Попробуйте другое имя" : S.tab === "unread" ? "Можно выдохнуть и вернуться к своим делам." : "Найдите друга по @user и скажите «привет»."}</p>${!S.filter && S.tab !== "unread" ? '<button class="text-button" id="empty-new">Начать разговор ↗</button>' : ""}</div>`;
@@ -563,6 +591,8 @@ async function openChat(peer) {
     messages(peer).find((m) => m.from !== S.profile.username && !m.read)?.id ||
     null;
   S.peer = peer;
+  const tools=toolsState();U.visitChat(tools,peer);U.chatOptions(tools,peer).unread=false;
+  applyToolsLook();
   closeNotifications(peer);
   S.reply = null;
   app.classList.add("chat-open");
@@ -587,7 +617,7 @@ function renderConversation() {
   }
   const peer = S.peer;
   if (!$("#composer", box))
-    box.innerHTML = `<header class="conversation-head">${button("Назад", "arrow", "icon-btn back", 'id="back"')}<button class="contact-head" id="contact-head">${avatar(peer)}<span><strong>${esc(name(peer))}</strong><small id="peer-status">${statusText(peer)}</small></span></button><div class="head-actions">${button("Поиск в переписке", "search", "icon-btn", 'id="message-search"')}${button("О чате", "more", "icon-btn", 'id="chat-menu"')}</div></header><div class="chat-search-panel" hidden><input id="message-filter" placeholder="Найти сообщение…" aria-label="Найти сообщение">${button("Закрыть поиск", "close", "icon-btn", 'id="close-filter"')}</div><div class="message-area" id="message-area"><div class="encryption-banner">${icon("lock")} Этот разговор виден только его участникам.</div><div id="messages"></div></div><div class="jump-controls"><button id="jump-unread" hidden>К новым сообщениям</button><button id="jump-latest" hidden>↓ Вниз <span id="jump-count"></span></button></div><div id="reply-bar"></div><form class="composer" id="composer">${button("Прикрепить файл", "attach", "icon-btn", 'type="button" id="attach"')}<textarea id="draft" rows="1" maxlength="10000" placeholder="Сообщение…" aria-label="Сообщение"></textarea>${button("Эмодзи", "smile", "icon-btn", 'type="button" id="emoji"')}${button("Голосовое сообщение", "mic", "icon-btn", 'type="button" id="record"')}${button("Отправить", "send", "send-btn", 'type="submit" id="send"')}</form><div class="composer-hint">Enter — отправить <span>Shift + Enter — новая строка</span>${icon("lock")}</div><input type="file" id="attachment" hidden>`;
+    box.innerHTML = `<header class="conversation-head">${button("Назад", "arrow", "icon-btn back", 'id="back"')}<button class="contact-head" id="contact-head">${avatar(peer)}<span><strong>${esc(name(peer))}</strong><small id="peer-status">${statusText(peer)}</small></span></button><div class="head-actions"><button id="chat-tools" class="icon-btn" title="Пространство чата" aria-label="Пространство чата">▦</button>${button("Поиск в переписке", "search", "icon-btn", 'id="message-search"')}${button("О чате", "more", "icon-btn", 'id="chat-menu"')}</div></header><div class="chat-search-panel" hidden><input id="message-filter" placeholder="Найти сообщение…" aria-label="Найти сообщение">${button("Закрыть поиск", "close", "icon-btn", 'id="close-filter"')}</div><div class="message-area" id="message-area"><div class="encryption-banner">${icon("lock")} Этот разговор виден только его участникам.</div><div id="messages"></div></div><div class="jump-controls"><button id="jump-unread" hidden>К новым сообщениям</button><button id="jump-latest" hidden>↓ Вниз <span id="jump-count"></span></button></div><div id="reply-bar"></div><form class="composer" id="composer">${button("Прикрепить файл", "attach", "icon-btn", 'type="button" id="attach"')}<textarea id="draft" rows="1" maxlength="10000" placeholder="Сообщение…" aria-label="Сообщение"></textarea>${button("Эмодзи", "smile", "icon-btn", 'type="button" id="emoji"')}${button("Голосовое сообщение", "mic", "icon-btn", 'type="button" id="record"')}${button("Отправить", "send", "send-btn", 'type="submit" id="send"')}</form><div class="composer-hint"><span id="draft-counter" aria-label="Символов в черновике"></span> Enter — отправить <span>Shift + Enter — новая строка</span>${icon("lock")}</div><input type="file" id="attachment" hidden>`;
   $("#contact-head").innerHTML =
     `${avatar(peer)}<span><strong>${esc(name(peer))}</strong><small id="peer-status">${statusText(peer)}</small></span>`;
   const draft = Object.hasOwn(S.vault.drafts || {}, peer)
@@ -626,6 +656,7 @@ function renderConversation() {
     e.target.value = "";
   });
   $("#emoji").onclick = emojiPicker;
+  $("#chat-tools").onclick = () => workspace();
   $("#record").onclick = safe(recordVoice);
   $("#composer").onsubmit = safe(async (e) => {
     e.preventDefault();
@@ -638,6 +669,7 @@ function renderConversation() {
     }
   };
   $("#draft").oninput = (e) => {
+    updateDraftCount();
     e.target.style.height = "auto";
     e.target.style.height = Math.min(e.target.scrollHeight, 140) + "px";
     stashDraft();
@@ -655,6 +687,7 @@ function renderConversation() {
     updateJumpButton();
   });
   $("#jump-unread").onclick = jumpToUnread;
+  updateDraftCount();
   renderMessages(!S.unreadAnchor);
 }
 function statusText(peer) {
@@ -738,7 +771,7 @@ function renderMessages(scroll = true) {
         }
         return (
           label +
-          `<div class="message-row ${mine ? "mine" : ""}" data-mid="${m.id}">${!mine && S.peer.startsWith("#") ? avatar(m.from, "tiny") : ""}<div class="bubble">${!mine && S.peer.startsWith("#") ? `<b class="sender-name">${esc(name(m.from))}</b>` : ""}${m.reply ? `<div class="reply-preview"><strong>${esc(name(m.reply.sender))}</strong><span>${esc(m.reply.preview)}</span></div>` : ""}${body}<div class="message-meta">${m.imported && m.status === "pending" ? "Импортировано · не отправлено · " : ""}${m.edited ? "изменено · " : ""}${time(m.ts)} ${mine ? `<span class="${m.status === "read" ? "read" : ""}">${m.failed ? "!" : m.status === "pending" ? "◷" : m.status === "sent" ? "✓" : "✓✓"}</span>` : ""}</div>${m.failed ? `<button class="retry-message" data-retry="${m.id}">Повторить отправку</button>` : ""}${
+          `<div class="message-row ${mine ? "mine" : ""}" data-mid="${m.id}">${!mine && S.peer.startsWith("#") ? avatar(m.from, "tiny") : ""}<div class="bubble">${!mine && S.peer.startsWith("#") ? `<b class="sender-name">${esc(name(m.from))}</b>` : ""}${m.reply ? `<div class="reply-preview" role="button" tabindex="0" data-reply-jump="${esc(m.reply.id)}"><strong>${esc(name(m.reply.sender))}</strong><span>${esc(m.reply.preview)}</span></div>` : ""}${body}<div class="message-meta">${m.imported && m.status === "pending" ? "Импортировано · не отправлено · " : ""}${m.edited ? "изменено · " : ""}${time(m.ts)} ${mine ? `<span class="${m.status === "read" ? "read" : ""}">${m.failed ? "!" : m.status === "pending" ? "◷" : m.status === "sent" ? "✓" : "✓✓"}</span>` : ""}</div>${m.failed ? `<button class="retry-message" data-retry="${m.id}">Повторить отправку</button>` : ""}${
             Object.keys(m.reactions || {}).length
               ? `<div class="reactions">${Object.values(m.reactions)
                   .map(
@@ -778,6 +811,7 @@ function renderMessages(scroll = true) {
         await flushOutbox();
       })),
   );
+  $$("[data-reply-jump]",root).forEach(b=>{b.onclick=()=>{const id=b.dataset.replyJump;const all=messages(S.peer),index=all.findIndex(m=>m.id===id);if(index<0)return toast("Сообщение отсутствует на этом устройстве");S.historyLimit=Math.max(S.historyLimit,all.length-index+10);renderMessages(false);const el=$(`[data-mid="${id}"]`);if(el)area.scrollTop+=el.getBoundingClientRect().top-area.getBoundingClientRect().top-40;};b.onkeydown=e=>{if(e.key==='Enter')b.click();};});
   if (scroll) {
     const a = $("#message-area");
     a.scrollTop = a.scrollHeight;
@@ -1125,6 +1159,21 @@ async function incoming(event) {
   const parts = event.topic.split("/");
   const kind = parts[2],
     nick = parts[3];
+  if (kind === "registry") {
+    if (!raw.length) return;
+    const profile = JSON.parse(C.text.decode(raw));
+    if (!(await C.verifyProfile(profile)) || profile.username !== nick) return;
+    const old = nick === S.profile.username ? S.profile : S.vault.contacts[nick];
+    if (!canApplyProfile(old, profile)) return;
+    if (nick === S.profile.username) {
+      S.profile = profile;
+      if ($("#my-profile")) $("#my-profile").innerHTML = avatar(profile);
+      // Refresh just the photo; never overwrite a form the user is typing in.
+      const photo = $("#profile-form .profile-edit > .avatar");
+      if (photo) photo.outerHTML = avatar(profile, "large");
+    } else S.vault.contacts[nick] = profile;
+    return;
+  }
   if (kind === "status") {
     const s = JSON.parse(C.text.decode(raw));
     S.online[nick] = s;
@@ -1334,6 +1383,7 @@ async function incoming(event) {
   if (
     !m.read &&
     S.vault.settings.notifications &&
+    !U.chatOptions(toolsState(),peer).muted &&
     "Notification" in window &&
     Notification.permission === "granted"
   ) {
@@ -1425,9 +1475,13 @@ function messageMenu(mid) {
   const mine = m.from === S.profile.username;
   modal(
     "Сообщение",
-    `<div class="reaction-picker">${REACTIONS.map((e) => `<button data-react="${e}" aria-label="Реакция ${e}" aria-pressed="${m.reactions?.[S.profile.username] === e}">${e}</button>`).join("")}</div><div class="menu-list"><button id="reply-action">Ответить ↩</button>${m.type === "text" ? '<button id="copy-action">Скопировать текст</button>' : ""}${mine && m.type === "text" ? '<button id="edit-action">Изменить</button>' : ""}${m.failed ? '<button id="retry-action">Повторить отправку</button>' : ""}${mine ? '<button class="danger" id="delete-action">Удалить для всех</button>' : ""}</div>`,
+    `<div class="reaction-picker">${REACTIONS.map((e) => `<button data-react="${e}" aria-label="Реакция ${e}" aria-pressed="${m.reactions?.[S.profile.username] === e}">${e}</button>`).join("")}</div><div class="menu-list"><button id="bookmark-action">${toolsState().bookmarks.includes(mid)?'★ Убрать из избранного':'☆ В избранное'}</button><button id="details-action">Подробности и реакции</button><button id="quote-action">Копировать цитату с автором</button><button id="workspace-action">Выбор сообщений и поиск</button><button id="reply-action">Ответить ↩</button>${m.type === "text" ? '<button id="copy-action">Скопировать текст</button>' : ""}${mine && m.type === "text" ? '<button id="edit-action">Изменить</button>' : ""}${m.failed ? '<button id="retry-action">Повторить отправку</button>' : ""}${mine ? '<button class="danger" id="delete-action">Удалить для всех</button>' : ""}</div>`,
     (d) => {
       d.classList.add("message-sheet");
+      $("#bookmark-action",d).onclick=safe(async()=>{const t=toolsState();t.bookmarks=t.bookmarks.includes(mid)?t.bookmarks.filter(id=>id!==mid):[...t.bookmarks,mid];await save();d.close();});
+      $("#details-action",d).onclick=()=>modal("Подробности сообщения",`<dl class="message-details"><dt>Автор</dt><dd>${esc(name(m.from))} · @${esc(m.from)}</dd><dt>Время</dt><dd>${esc(new Date(m.ts*1000).toLocaleString('ru'))}</dd><dt>ID</dt><dd>${esc(m.id)}</dd><dt>Тип / статус</dt><dd>${esc(m.type)} / ${esc(m.status||'')}</dd><dt>Вложение</dt><dd>${esc(m.filename||'—')} · ${m.data?C.un64(m.data).length:0} байт</dd><dt>Реакции</dt><dd>${Object.entries(m.reactions||{}).map(([who,e])=>esc(e+' '+name(who))).join('<br>')||'Нет'}</dd></dl>`);
+      $("#quote-action",d).onclick=safe(async()=>{await navigator.clipboard.writeText(U.transcript([m],{[m.from]:name(m.from)}));d.close();toast("Цитата скопирована");});
+      $("#workspace-action",d).onclick=()=>workspace();
       $$("[data-react]", d).forEach(
         (b) =>
           (b.onclick = safe(async () => {
@@ -1759,9 +1813,21 @@ function settings() {
   const p = S.profile;
   modal(
     "Настройки",
-    `<form id="profile-form"><div class="profile-edit">${avatar(p, "large")}<div><strong>@${esc(p.username)}</strong><label class="text-button">Изменить фото<input type="file" id="avatar-file" accept="image/jpeg,image/png,image/webp" hidden></label></div></div><label>Имя<input name="name" value="${esc(p.name)}" maxlength="80" required></label><label>О себе<textarea name="bio" maxlength="300" placeholder="Пару слов о вас…">${esc(p.bio || "")}</textarea></label><button class="primary full">Сохранить профиль</button><p class="form-error" id="profile-error"></p></form><div class="settings-section"><h3>Как вам удобно</h3><label class="setting-row"><span>Отправлять отметки о прочтении</span><input id="read-setting" type="checkbox" ${S.vault.settings.read ? "checked" : ""}></label><label class="setting-row"><span>Показывать «печатает»</span><input id="typing-setting" type="checkbox" ${S.vault.settings.typing ? "checked" : ""}></label><label class="setting-row"><span>Уведомления в браузере</span><input id="notification-setting" type="checkbox" ${S.vault.settings.notifications ? "checked" : ""}></label><label class="setting-row"><span>Анимированные смайлики</span><input id="emoji-animation-setting" type="checkbox" ${S.vault.settings.animateEmoji !== false ? "checked" : ""}></label><button class="setting-row" id="theme-setting"><span>Сменить светлую / тёмную тему</span>${icon("sun")}</button><label class="setting-row"><span>Цвет оформления</span><select id="accent-setting"><option value="default">Зелёный</option><option value="blue">Синий</option><option value="violet">Фиолетовый</option><option value="orange">Оранжевый</option></select></label><label class="setting-row"><span>Логотип в цвет темы</span><input id="logo-tint-setting" type="checkbox"></label><button id="test-notification" class="setting-row">Проверить уведомления</button></div><div class="menu-list"><button id="backup">${icon("download")} Скачать зашифрованную копию</button><label class="import-label">Импортировать копию<input id="restore" type="file" accept=".json" hidden></label><button id="transfer-history">Перенос истории — Android / Windows / Web</button><button id="terms-setting">Конфиденциальность и условия</button><button id="logout" class="danger">${icon("logout")} Выйти из аккаунта</button></div>${downloadsHTML()}<p class="tiny-note"><button type="button" id="web-version">CatChat ${A.APP_VERSION} Web</button><br>Ключи открыты только в памяти вкладки. История зашифрована в этом браузере. При выходе она сохраняется.</p>`,
+    `<form id="profile-form"><div class="profile-edit">${avatar(p, "large")}<div><strong>@${esc(p.username)}</strong><label class="text-button">Изменить фото<input type="file" id="avatar-file" accept="image/jpeg,image/png,image/webp" hidden></label></div></div><div class="profile-actions"><button type="button" id="refresh-own-profile">Обновить с другого устройства</button><button type="button" id="remove-own-avatar">Убрать фото</button></div><label>Имя<input name="name" value="${esc(p.name)}" maxlength="80" required></label><label>О себе<textarea name="bio" maxlength="300" placeholder="Пару слов о вас…">${esc(p.bio || "")}</textarea></label><button class="primary full">Сохранить профиль</button><p class="form-error" id="profile-error"></p></form><div class="settings-section"><h3>Как вам удобно</h3><label class="setting-row"><span>Отправлять отметки о прочтении</span><input id="read-setting" type="checkbox" ${S.vault.settings.read ? "checked" : ""}></label><label class="setting-row"><span>Показывать «печатает»</span><input id="typing-setting" type="checkbox" ${S.vault.settings.typing ? "checked" : ""}></label><label class="setting-row"><span>Уведомления в браузере</span><input id="notification-setting" type="checkbox" ${S.vault.settings.notifications ? "checked" : ""}></label><label class="setting-row"><span>Анимированные смайлики</span><input id="emoji-animation-setting" type="checkbox" ${S.vault.settings.animateEmoji !== false ? "checked" : ""}></label><button class="setting-row" id="theme-setting"><span>Сменить светлую / тёмную тему</span>${icon("sun")}</button><label class="setting-row"><span>Цвет оформления</span><select id="accent-setting"><option value="default">Зелёный</option><option value="blue">Синий</option><option value="violet">Фиолетовый</option><option value="orange">Оранжевый</option></select></label><label class="setting-row"><span>Логотип в цвет темы</span><input id="logo-tint-setting" type="checkbox"></label><button id="test-notification" class="setting-row">Проверить уведомления</button></div><div class="menu-list"><button id="backup">${icon("download")} Скачать зашифрованную копию</button><label class="import-label">Импортировать копию<input id="restore" type="file" accept=".json" hidden></label><button id="transfer-history">Перенос истории — Android / Windows / Web</button><button id="terms-setting">Конфиденциальность и условия</button><button id="logout" class="danger">${icon("logout")} Выйти из аккаунта</button></div>${downloadsHTML()}<p class="tiny-note"><button type="button" id="web-version">CatChat ${A.APP_VERSION} Web</button><br>Ключи открыты только в памяти вкладки. История зашифрована в этом браузере. При выходе она сохраняется.</p>`,
     (d) => {
       let avatarData = p.avatar_b64;
+      $("#refresh-own-profile", d).onclick = safe(async () => {
+        const next = await api("profile/" + S.profile.username);
+        if (!(await C.verifyProfile(next)) || !canApplyProfile(S.profile, next)) throw Error("Профиль не прошёл проверку");
+        S.profile = next;
+        $("#my-profile").innerHTML = avatar(next);
+        settings();
+        toast("Профиль обновлён с другого устройства");
+      });
+      $("#remove-own-avatar", d).onclick = () => {
+        avatarData = null;
+        toast("Фото будет удалено после сохранения профиля");
+      };
       $("#avatar-file", d).onchange = safe(async (e) => {
         const f = e.target.files[0];
         if (!f) return;
@@ -1791,14 +1857,16 @@ function settings() {
         const b = $(".primary", d);
         b.disabled = true;
         try {
+          if (S.profile.sig !== p.sig) throw Error("Профиль изменён на другом устройстве. Откройте настройки заново перед сохранением.");
           const f = new FormData(e.target);
           const profile = await C.signProfile(
             {
-              ...p,
+              ...S.profile,
               name: f.get("name").trim() || p.username,
               bio: f.get("bio").trim(),
-              ...(avatarData ? { avatar_b64: avatarData } : {}),
+              avatar_b64: avatarData || null,
               ts: C.now(),
+              profile_rev: Math.max(Date.now(), Number(S.profile.profile_rev || S.profile.ts * 1000 || 0) + 1),
             },
             S.ident,
           );

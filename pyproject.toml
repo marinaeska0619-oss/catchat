@@ -1,6 +1,6 @@
 [project]
 name = "catchat"
-version = "0.9.2"
+version = "1.0.0"
 description = "CatChat — защищённый MQTT-мессенджер"
 requires-python = ">=3.10,<3.14"
 dependencies = [

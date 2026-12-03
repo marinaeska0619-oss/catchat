@@ -62,7 +62,7 @@ def nested(app, name, **env):
 
 
 def test_version_reactions(app):
-    assert app.APP_VERSION == "0.9.2"
+    assert app.APP_VERSION == "1.0.0"
     assert len(app.REACTIONS) == len(set(app.REACTIONS)) == 32
     web = (ROOT / "web/src/emoji.js").read_text()
     assert all(json.dumps(em, ensure_ascii=False) in web for em in app.REACTIONS)
@@ -246,12 +246,12 @@ def test_build_metadata_matches_app_and_excludes_web():
     spec = importlib.util.spec_from_file_location("native_build_test", ROOT / "build_native.py")
     builder = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(builder)
-    assert builder.app_version() == "0.9.2"
+    assert builder.app_version() == "1.0.0"
     original = '[project]\nversion = "0.9.1"\n[tool.flet.app]\nexclude = ["build"]\n'
-    prepared = builder.project_for_build(original, "0.9.2")
+    prepared = builder.project_for_build(original, "1.0.0")
     import tomllib
     config = tomllib.loads(prepared)
-    assert config["project"]["version"] == "0.9.2"
+    assert config["project"]["version"] == "1.0.0"
     assert config["tool"]["flet"]["android"]["min_sdk_version"] == 23
     overrides = config["tool"]["flet"]["flutter"]["pubspec"]["dependency_overrides"]
     assert overrides["record_platform_interface"] == "1.2.0"

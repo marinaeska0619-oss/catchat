@@ -150,7 +150,7 @@ const buildID = createHash("sha256")
   .update(await readFile(path.join(here, "static/pwa-512.png")))
   .digest("hex")
   .slice(0, 24);
-const version = { build: buildID, version: "0.9.1-web.3" };
+const version = { build: buildID, version: "1.0.0-web.1" };
 await writeFile(path.join(output, "version.json"), JSON.stringify(version));
 await writeFile(
   path.join(output, "build-info.js"),

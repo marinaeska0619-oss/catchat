@@ -249,7 +249,7 @@ try {
   });
   await user.waitForTimeout(1800);
   await expect(user.locator("#blocked-screen")).toBeVisible();
-  await publish({ maintenance: false, min_version: "0.9.2" });
+  await publish({ maintenance: false, min_version: "1.0.1" });
   await expect(user.locator("#blocked-screen")).toContainText(
     "Нужно обновить",
     { timeout: 10000 },

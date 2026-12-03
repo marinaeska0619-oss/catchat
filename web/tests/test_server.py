@@ -220,3 +220,23 @@ def test_registration_login_with_public_origin_and_internal_host(client):
     login(client, 'proxyuser', identity)
     assert client.get('/api/events').status_code == 200
     assert packet(client, 'status', 'proxyuser', {'online': True, 'ts': 123}).status_code == 200
+
+
+def test_remote_own_profile_events_and_revision_guard(client):
+    identity, profile = account(client, 'alice')
+    login(client, 'alice', identity)
+    fresh = p.sign_profile({**profile, 'name': 'Phone', 'avatar_b64': 'YQ==', 'profile_rev': 100001}, identity)
+    transport.save('catchat/v3/registry/alice', json.dumps(fresh).encode())
+    found = client.get('/api/events').json()['events']
+    assert len(found) == 1 and found[0]['topic'] == 'catchat/v3/registry/alice'
+    assert transport.profile('alice')['name'] == 'Phone'
+    # Stale signed profiles and one-key substitutions must not replace metadata.
+    transport.save('catchat/v3/registry/alice', json.dumps(profile).encode())
+    different = p.sign_profile({**fresh, 'enc_pub': p.generate_identity()['enc_pub'], 'profile_rev': 100002}, identity)
+    transport.save('catchat/v3/registry/alice', json.dumps(different).encode())
+    assert transport.profile('alice')['enc_pub'] == identity['enc_pub']
+    assert transport.profile('alice')['name'] == 'Phone'
+    assert client.put('/api/profile', json=profile).status_code == 409
+    removed = p.sign_profile({**fresh, 'avatar_b64': None, 'profile_rev': 100003}, identity)
+    assert client.put('/api/profile', json=removed).status_code == 200
+    assert transport.profile('alice')['avatar_b64'] is None

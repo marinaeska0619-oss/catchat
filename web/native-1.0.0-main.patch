@@ -1,0 +1,1450 @@
+diff --git a/build_native.py b/build_native.py
+new file mode 100644
+index 0000000..274fced
+--- /dev/null
++++ b/build_native.py
+@@ -0,0 +1,158 @@
++"""Build CatChat APK/Windows from Python source, with matching package metadata.
++
++Usage: python build_native.py apk | windows | package-windows
++Flet/Flutter prerequisites are the same as .github/workflows/build.yml.
++Never put signing passwords or private keys in this file.
++"""
++import ast
++from collections import deque
++import os
++from pathlib import Path
++import re
++import shutil
++import subprocess
++import sys
++import zipfile
++
++ROOT = Path(__file__).resolve().parent
++
++
++def app_version():
++    tree = ast.parse((ROOT / "main.py").read_text(encoding="utf-8"))
++    for node in tree.body:
++        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "APP_VERSION" for t in node.targets):
++            version = ast.literal_eval(node.value)
++            if isinstance(version, str) and re.fullmatch(r"\d+\.\d+\.\d+", version):
++                return version
++    raise ValueError("APP_VERSION missing or invalid")
++
++
++def project_for_build(text, version):
++    """Runtime-only metadata update: a main.py-only upgrade need not change main's TOML."""
++    text, count = re.subn(r'(?m)^version\s*=\s*"[^"\n]+"', f'version = "{version}"', text, count=1)
++    if count != 1:
++        raise ValueError("Project version not found")
++    # The web checkout contains node_modules, test databases and public site config.
++    # None of that belongs inside APK/EXE. Keep this working on native-only main too.
++    text = re.sub(r'(?m)^exclude\s*=\s*\[', 'exclude = ["web", "tests", "native-dist", ', text, count=1)
++    # record_android needs API 23; the Flet 0.28.3 template otherwise uses 21.
++    android = re.search(r"(?ms)^\[tool\.flet\.android\][^\n]*\n.*?(?=^\[|\Z)", text)
++    if android:
++        section = android.group(0)
++        minimum = re.search(r"(?m)^min_sdk_version\s*=\s*(\d+)", section)
++        if minimum:
++            if int(minimum.group(1)) < 23:
++                section = section[:minimum.start(1)] + "23" + section[minimum.end(1):]
++        else:
++            section += "min_sdk_version = 23\n"
++        text = text[:android.start()] + section + text[android.end():]
++    else:
++        text += "\n[tool.flet.android]\nmin_sdk_version = 23\n"
++    # record 5.x allows newer platform-interface 1.x releases with breaking
++    # signatures; the old Flet recorder then fails even on Android/Windows
++    # because Dart still compiles record_linux. Pin the coherent 5.2.1 suite.
++    table = "[tool.flet.flutter.pubspec.dependency_overrides]"
++    if table in text:
++        raise ValueError("Existing Flutter dependency overrides: merge recorder pins explicitly")
++    text += "\n" + table + "\n" + "\n".join([
++        'record = "5.2.1"', 'record_platform_interface = "1.2.0"',
++        'record_android = "1.3.1"', 'record_darwin = "1.2.0"',
++        'record_linux = "0.7.2"', 'record_web = "1.1.5"', 'record_windows = "1.0.5"',
++    ]) + "\n"
++    return text
++
++
++def run_logged(command):
++    """Keep live output and surface actionable failures in Actions annotations."""
++    tail = deque(maxlen=70)
++    process = subprocess.Popen(command, cwd=ROOT, stdout=subprocess.PIPE,
++                               stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
++    for line in process.stdout:
++        print(line, end="", flush=True)
++        tail.append(line.rstrip())
++    code = process.wait()
++    if code:
++        if os.getenv("GITHUB_ACTIONS") == "true":
++            message = "\n".join(tail)[-12000:]
++            print("\n::error title=Native build failed::" + message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
++        raise subprocess.CalledProcessError(code, command)
++
++
++def build(platform):
++    version = app_version()
++    project = ROOT / "pyproject.toml"
++    original = project.read_bytes()
++    try:
++        project.write_text(project_for_build(original.decode("utf-8"), version), encoding="utf-8")
++        assets = ROOT / "assets"
++        assets.mkdir(exist_ok=True)
++        shutil.copyfile(ROOT / "icon.png", assets / "icon.png")
++        major, minor, patch = map(int, version.split("."))
++        run_logged(["flet", "build", platform, "--verbose", "--no-rich-output", "--skip-flutter-doctor",
++                    "--build-version", version, "--build-number", str(major * 10000 + minor * 100 + patch)])
++    finally:
++        project.write_bytes(original)
++
++
++def package_windows():
++    version = app_version()
++    output = ROOT / "build" / "windows"
++    executable = next((p for p in output.glob("*.exe") if p.stem.lower() == "catchat"), None)
++    if executable is None:
++        raise FileNotFoundError("build/windows/catchat.exe not found; build Windows first")
++    artifacts = ROOT / "native-dist"
++    artifacts.mkdir(exist_ok=True)
++    with zipfile.ZipFile(artifacts / f"CatChat_{version}_Windows_Portable.zip", "w", zipfile.ZIP_DEFLATED) as z:
++        for path in sorted(output.rglob("*")):
++            if path.is_file():
++                z.write(path, Path("CatChat") / path.relative_to(output))
++    compiler = shutil.which("ISCC.exe") or str(Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) /
++                                                "Inno Setup 6" / "ISCC.exe")
++    if not Path(compiler).is_file():
++        raise FileNotFoundError("Inno Setup 6 is required to create Setup.exe; portable ZIP is ready")
++    # Per-user install: no administrator rights and no deletion of the user's history.
++    script = artifacts / "CatChat.iss"
++    script.write_text(f'''[Setup]
++AppId=CatChat.Telephone.Desktop
++AppName=CatChat
++AppVersion={version}
++AppPublisher=Tele-phone
++DefaultDirName={{localappdata}}\\Programs\\CatChat
++DefaultGroupName=CatChat
++PrivilegesRequired=lowest
++OutputDir={artifacts}
++OutputBaseFilename=CatChat_{version}_Setup
++Compression=lzma2
++SolidCompression=yes
++WizardStyle=modern
++UninstallDisplayIcon={{app}}\\{executable.name}
++[Files]
++Source: "{output}\\*"; DestDir: "{{app}}"; Flags: ignoreversion recursesubdirs createallsubdirs
++[Icons]
++Name: "{{group}}\\CatChat"; Filename: "{{app}}\\{executable.name}"
++Name: "{{userdesktop}}\\CatChat"; Filename: "{{app}}\\{executable.name}"; Tasks: desktopicon
++[Tasks]
++Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
++[Run]
++Filename: "{{app}}\\{executable.name}"; Description: "Launch CatChat"; Flags: nowait postinstall skipifsilent
++''', encoding="utf-8-sig")
++    run_logged([compiler, str(script)])
++
++
++def main():
++    target = sys.argv[1] if len(sys.argv) == 2 else ""
++    if target not in ("apk", "windows", "package-windows"):
++        raise SystemExit("Usage: python build_native.py apk | windows | package-windows")
++    if target != "package-windows":
++        build(target)
++    if target in ("windows", "package-windows"):
++        package_windows()
++
++
++if __name__ == "__main__":
++    try:
++        main()
++    except Exception as exc:
++        if os.getenv("GITHUB_ACTIONS") == "true":
++            print("::error title=Native packaging failed::" + str(exc).replace("%", "%25").replace("\n", "%0A"))
++        raise
+diff --git a/main.py b/main.py
+index 6a85232..4ed9616 100644
+--- a/main.py
++++ b/main.py
+@@ -1,5 +1,8 @@
+ import flet as ft
++import chat_tools as ct
+ import base64
++import asyncio
++import math
+ import hashlib
+ import hmac
+ import io
+@@ -61,7 +64,7 @@ try:  # разрешение на уведомления (Android 13+)
+     import flet_permission_handler as fph
+ except Exception:
+     fph = None
+-APP_VERSION = "0.9.1"
++APP_VERSION = "1.0.0"
+ 
+ #EMQX Cloud
+ MQTT_HOST = os.getenv("CATCHAT_MQTT_HOST", "eebdf7ae.ala.asia-southeast1.emqxsl.com")
+@@ -89,7 +92,10 @@ ST_PENDING, ST_SENT, ST_DELIVERED, ST_READ = 0, 1, 2, 3
+ 
+ MSG_TYPES = ("text", "image", "file", "gif", "video", "voice")
+ CONTROL_TYPES = ("edit", "del", "react", "group")  # служебные пакеты: правка/удаление/реакция/группа
+-REACTIONS = ["👍", "❤️", "😂", "😮", "😢", "🔥", "🙏", "👎"]
++REACTIONS = ["👍", "❤️", "😂", "😮", "😢", "🔥", "🙏", "👎",
++             "🥰", "😍", "🤣", "😭", "🤔", "🤯", "😎", "🥳",
++             "👏", "🙌", "🤝", "💪", "🫶", "💯", "🎉", "✨",
++             "🤗", "😱", "😴", "🤩", "🥹", "😡", "🤦", "✅"]
+ OUTBOX_RETRY = 60            # через сколько секунд повторять неподтверждённую отправку
+ OUTBOX_MAX_AGE = 7 * 86400   # сколько дней пытаться доставить
+ VOICE_MAX_SEC = 120
+@@ -333,6 +339,72 @@ def is_emoji_only(text, max_count=3):
+     return 0 < count <= max_count
+ 
+ 
++def profile_clock(profile):
++    return float(profile.get("profile_rev") or float(profile.get("ts") or 0) * 1000)
++
++
++def own_profile_is_current(profile, user, identity):
++    try:
++        return (isinstance(profile, dict) and profile.get("username") == user.get("username")
++                and profile.get("sign_pub") == identity["sign_pub"]
++                and profile.get("enc_pub") == identity["enc_pub"]
++                and verify_profile(profile) and math.isfinite(profile_clock(profile))
++                and profile_clock(profile) >= float(user.get("profile_rev") or float(user.get("profile_ts") or 0) * 1000)
++                and isinstance(profile.get("name"), str) and len(profile["name"]) <= 80
++                and (not profile.get("avatar_b64") or isinstance(profile["avatar_b64"], str)
++                     and len(profile["avatar_b64"]) <= 200000))
++    except (ValueError, TypeError, KeyError):
++        return False
++
++
++def stage_chat_scroll(control, key=None):
++    """Queue a zero-duration jump in the SAME Flet update, including first mount.
++
++    Flet 0.28.3 auto_scroll always animates for one second. Its scroll_to method
++    calls update() immediately, so stage its identical wire command before mount.
++    """
++    control.auto_scroll = False
++    control._set_attr_json("method", {"n": "scroll_to", "i": uuid.uuid4().hex,
++                                    "p": {"offset": None if key else -1,
++                                          "key": key, "duration": 0}})
++
++
++def scroll_is_at_bottom(pixels, maximum, threshold=80):
++    return math.isfinite(pixels) and math.isfinite(maximum) and maximum - pixels <= threshold
++
++
++def chat_is_readable(state, view, app_state, peer):
++    return (state.get("screen") == "chat" and state.get("active_peer") == peer
++            and view.get("peer") == peer and view.get("at_bottom", True)
++            and app_state.get("fg", True))
++
++
++class AnimatedEmoji(ft.Container):
++    """Two local pulses only; Unicode text and protocol are unchanged."""
++    def __init__(self, content):
++        super().__init__(content=content, scale=1.0,
++                         animate_scale=ft.Animation(240, ft.AnimationCurve.EASE_IN_OUT))
++        self._alive = False
++
++    def did_mount(self):
++        self._alive = True
++        self.page.run_task(self._pulse)
++
++    def will_unmount(self):
++        self._alive = False
++
++    async def _pulse(self):
++        for scale in (1.12, 1.0, 1.12, 1.0):
++            await asyncio.sleep(0.26)
++            if not self._alive:
++                return
++            try:
++                self.scale = scale
++                self.update()
++            except (AssertionError, RuntimeError):
++                return  # chat has already been unmounted
++
++
+ def msg_preview(m):
+     t = m.get("type")
+     if t == "image":
+@@ -724,7 +796,8 @@ def derive_key(password, rec, salt=None):
+     salt = salt if salt is not None else b64d(rec["salt"])
+     if rec.get("kdf") == "scrypt":
+         n, r, p = int(rec["n"]), int(rec["r"]), int(rec["p"])
+-        if not (2 ** 10 <= n <= 2 ** 17 and 1 <= r <= 16 and 1 <= p <= 4):  # защита от «бомбы» в чужом профиле
++        if not (2 ** 10 <= n <= 2 ** 17 and n & (n - 1) == 0 and 1 <= r <= 16 and 1 <= p <= 4
++                and n * r <= 524288 and n * p <= 131072):  # защита от «бомбы» в чужом профиле
+             raise ValueError("bad scrypt params")
+         return Scrypt(salt=salt, length=32, n=n, r=r, p=p).derive(password.encode("utf-8"))
+     it = int(rec["iter"])
+@@ -1103,15 +1176,20 @@ class Store:
+         self.run("DELETE FROM messages WHERE id=?", (msg_id,))
+ 
+     def messages(self, peer, limit=300, before=None):
+-        """Последние limit сообщений чата (по возрастанию времени); before — только старше этого ts."""
+-        if before is None:
+-            sql, args = "SELECT * FROM messages WHERE peer=? ORDER BY ts DESC LIMIT ?", (peer, limit)
+-        else:
+-            sql, args = "SELECT * FROM messages WHERE peer=? AND ts<? ORDER BY ts DESC LIMIT ?", (peer, before, limit)
+-        return [self._decode(m) for m in self.all(f"SELECT * FROM ({sql}) ORDER BY ts", args)]
++        """Stable (ts, id) cursor; a legacy timestamp cursor is still accepted."""
++        where, args = "peer=?", [peer]
++        if isinstance(before, (tuple, list)) and len(before) == 2:
++            where += " AND (ts<? OR (ts=? AND id<?))"
++            args.extend([before[0], before[0], before[1]])
++        elif before is not None:
++            where += " AND ts<?"
++            args.append(before)
++        args.append(limit)
++        sql = f"SELECT * FROM messages WHERE {where} ORDER BY ts DESC, id DESC LIMIT ?"
++        return [self._decode(m) for m in self.all(f"SELECT * FROM ({sql}) ORDER BY ts, id", args)]
+ 
+     def last_message(self, peer):
+-        return self._decode(self.one("SELECT * FROM messages WHERE peer=? ORDER BY ts DESC LIMIT 1", (peer,)))
++        return self._decode(self.one("SELECT * FROM messages WHERE peer=? ORDER BY ts DESC, id DESC LIMIT 1", (peer,)))
+ 
+     def raise_status(self, msg_id, status, sender=None):
+         sql, args = "UPDATE messages SET status=? WHERE id=? AND status<?", [status, msg_id, status]
+@@ -1137,10 +1215,22 @@ class Store:
+         return [r["file_path"] for r in rows]
+ 
+     def clear_history(self, peer):
+-        self.run("DELETE FROM messages WHERE peer=?", (peer,))
++        with self.lock, self.db:
++            ids = {r["id"] for r in self.db.execute("SELECT id FROM messages WHERE peer=?", (peer,))}
++            self.db.execute("DELETE FROM outbox WHERE id IN (SELECT id FROM messages WHERE peer=?)", (peer,))
++            # Pending edits/reactions also reference the deleted messages. Keep unrelated
++            # chats and group-leave/sync controls intact (they have no message ref).
++            for row in self.db.execute("SELECT id, to_nick, frame FROM outbox WHERE frame IS NOT NULL").fetchall():
++                try:
++                    meta, _ = unpack_frame(b64d(row["frame"]))
++                    if isinstance(meta, dict) and isinstance(meta.get("ref"), str) and meta["ref"] in ids:
++                        self.db.execute("DELETE FROM outbox WHERE id=? AND to_nick=?", (row["id"], row["to_nick"]))
++                except (ValueError, TypeError, struct.error):
++                    pass
++            self.db.execute("DELETE FROM messages WHERE peer=?", (peer,))
+ 
+     def delete_chat(self, peer):
+-        self.run("DELETE FROM messages WHERE peer=?", (peer,))
++        self.clear_history(peer)
+         self.run("DELETE FROM chats WHERE peer=?", (peer,))
+         if peer.startswith("#"):
+             self.delete_group(peer[1:])
+@@ -1201,13 +1291,22 @@ def make_backup(password, owner):
+     rels |= {c["avatar_path"] for c in data["contacts"] if c.get("avatar_path")}
+     rels |= {g["path"] for g in data["gifs"]}
+     buf = io.BytesIO()
++    raw_json = json.dumps(data, ensure_ascii=False).encode("utf-8")
++    if len(raw_json) > BACKUP_JSON_MAX or len(rels) >= BACKUP_ENTRY_MAX:
++        raise ValueError("Копия слишком большая")
++    expanded = len(raw_json)
+     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+-        z.writestr("data.json", json.dumps(data, ensure_ascii=False))
++        z.writestr("data.json", raw_json)
+         for rel in sorted(rels):
+             name = os.path.basename(rel or "")
+             path = abs_path(rel)
+-            if _SAFE_FILE_RE.fullmatch(name) and os.path.isfile(path):
++            if backup_cache_path(rel) and backup_safe_name(name) and os.path.isfile(path):
++                expanded += os.path.getsize(path)
++                if expanded > BACKUP_EXPANDED_MAX:
++                    raise ValueError("Копия слишком большая")
+                 z.write(path, f"cache/{name}")
++    if len(buf.getbuffer()) > BACKUP_MAX_BYTES - 8192:
++        raise ValueError("Копия слишком большая")
+     salt, nonce = os.urandom(16), os.urandom(12)
+     rec = _kdf_params()
+     key = derive_key(password, rec, salt)
+@@ -1216,56 +1315,169 @@ def make_backup(password, owner):
+     return BACKUP_MAGIC + struct.pack(">I", len(header)) + header + ct
+ 
+ 
++BACKUP_MAX_BYTES = 50_000_000
++BACKUP_EXPANDED_MAX = 80_000_000
++BACKUP_JSON_MAX = 10_000_000
++BACKUP_ENTRY_MAX = 5000
++
++
++def backup_safe_name(name):
++    return isinstance(name, str) and name not in (".", "..") and _SAFE_FILE_RE.fullmatch(name) is not None
++
++
++def backup_cache_path(value):
++    if value is None or value == "":
++        return True
++    return (isinstance(value, str) and value.startswith(CACHE_REL + "/")
++            and backup_safe_name(value[len(CACHE_REL) + 1:]))
++
++
++def validate_backup(data, files, owner=None):
++    """Validate the ENTIRE import before any file/SQLite mutation. No historical signatures are implied."""
++    if (not isinstance(data, dict) or data.get("v") != 1 or not valid_nick(data.get("owner"))
++            or (owner is not None and data["owner"] != owner)):
++        raise ValueError("Копия другого аккаунта или неподдерживаемый формат")
++    if not isinstance(files, dict) or len(files) >= BACKUP_ENTRY_MAX:
++        raise ValueError("Слишком много вложений")
++    total = 0
++    for name, raw in files.items():
++        if not backup_safe_name(name) or not isinstance(raw, bytes):
++            raise ValueError("Небезопасное имя вложения")
++        total += len(raw)
++        if total > BACKUP_EXPANDED_MAX:
++            raise ValueError("Копия слишком большая")
++    def peer(value):
++        return valid_nick(value) or (isinstance(value, str) and value.startswith("#") and valid_msg_id(value[1:]))
++    def number(value):
++        return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
++    def key(value):
++        try:
++            return isinstance(value, str) and len(base64.b64decode(value, validate=True)) == 32
++        except (ValueError, TypeError):
++            return False
++    def rows(section):
++        result = data.get(section, [])
++        if not isinstance(result, list) or len(result) > 100000 or not all(isinstance(r, dict) for r in result):
++            raise ValueError("Повреждённый раздел: " + section)
++        return result
++    for m in rows("messages"):
++        if (not valid_msg_id(m.get("id")) or not peer(m.get("peer"))
++                or not (valid_nick(m.get("sender")) or m.get("sender") == "~")
++                or m.get("type") not in (*MSG_TYPES, "service") or not number(m.get("ts"))
++                or m.get("status", 0) not in (0, 1, 2, 3) or m.get("is_read", 0) not in (0, 1)
++                or m.get("edited", 0) not in (0, 1) or not backup_cache_path(m.get("file_path"))):
++            raise ValueError("Повреждённое сообщение")
++        for field in ("text", "filename"):
++            if m.get(field) is not None and not isinstance(m[field], str):
++                raise ValueError("Повреждённый текст сообщения")
++        for field in ("meta", "reactions"):
++            value = m.get(field)
++            if value:
++                value = json.loads(value) if isinstance(value, str) else value
++                if not isinstance(value, dict):
++                    raise ValueError("Повреждённые данные сообщения")
++                if field == "reactions" and any(not valid_nick(who) or not isinstance(em, str) or len(em) > 32
++                                                for who, em in value.items()):
++                    raise ValueError("Повреждённые реакции")
++    for c in rows("chats"):
++        if not peer(c.get("peer")) or not number(c.get("created", 0)):
++            raise ValueError("Повреждённый чат")
++    for c in rows("contacts"):
++        if (not valid_nick(c.get("nick")) or not key(c.get("enc_pub")) or not key(c.get("sign_pub"))
++                or not backup_cache_path(c.get("avatar_path"))
++                or any(c.get(f) is not None and not isinstance(c[f], str) for f in ("name", "bio"))):
++            raise ValueError("Повреждённый контакт")
++    for g in rows("groups"):
++        members = json.loads(g["members"]) if isinstance(g.get("members"), str) else g.get("members")
++        if (not valid_msg_id(g.get("id")) or not valid_nick(g.get("owner"))
++                or not isinstance(g.get("name"), str) or not isinstance(members, list)
++                or len(members) > GROUP_MAX or not all(valid_nick(m) for m in members)
++                or not number(g.get("created", 0)) or not isinstance(g.get("rev", 0), int)):
++            raise ValueError("Повреждённая группа")
++    for g in rows("gifs"):
++        if not g.get("path") or not backup_cache_path(g["path"]) or not number(g.get("ts", 0)):
++            raise ValueError("Повреждённый GIF")
++
++
+ def read_backup(blob, password):
+-    """(data, {имя: bytes}). ValueError — не копия CatChat; InvalidTag — неверный пароль."""
+-    if not blob.startswith(BACKUP_MAGIC):
+-        raise ValueError("not a CatChat backup")
++    """Bounded, authenticated .ccbak; old scrypt/PBKDF2 copies stay compatible."""
+     off = len(BACKUP_MAGIC)
++    if (not isinstance(blob, bytes) or len(blob) > BACKUP_MAX_BYTES or len(blob) < off + 4 + 16
++            or not blob.startswith(BACKUP_MAGIC)):
++        raise ValueError("not a CatChat backup or too large")
+     (n,) = struct.unpack(">I", blob[off:off + 4])
++    if not 2 <= n <= 4096 or off + 4 + n + 16 > len(blob):
++        raise ValueError("bad backup header length")
+     header_raw = blob[off + 4:off + 4 + n]
+     header = json.loads(header_raw.decode("utf-8"))
++    if (not isinstance(header, dict) or len(b64d(header.get("salt", ""))) != 16
++            or len(b64d(header.get("nonce", ""))) != 12):
++        raise ValueError("bad backup salt/nonce")
+     key = derive_key(password, header)
+     plain = AESGCM(key).decrypt(b64d(header["nonce"]), blob[off + 4 + n:], BACKUP_MAGIC + header_raw)
+     files = {}
+     with zipfile.ZipFile(io.BytesIO(plain)) as z:
+-        data = json.loads(z.read("data.json").decode("utf-8"))
+-        for info in z.infolist():
++        entries = z.infolist()
++        if (len(entries) > BACKUP_ENTRY_MAX or len({e.filename for e in entries}) != len(entries)
++                or sum(e.file_size for e in entries) > BACKUP_EXPANDED_MAX):
++            raise ValueError("unsafe backup archive size/duplicates")
++        for info in entries:
+             name = info.filename
+-            if name.startswith("cache/") and _SAFE_FILE_RE.fullmatch(name[6:]) and info.file_size < 50_000_000:
+-                files[name[6:]] = z.read(info)
++            if (info.file_size > BACKUP_MAX_BYTES or
++                    not (name == "data.json" or name.startswith("cache/") and backup_safe_name(name[6:]))):
++                raise ValueError("unsafe backup path/entry size")
++            if name == "data.json" and info.file_size > BACKUP_JSON_MAX:
++                raise ValueError("too much backup JSON")
++        data = json.loads(z.read("data.json").decode("utf-8"))
++        for info in entries:
++            if info.filename.startswith("cache/"):
++                files[info.filename[6:]] = z.read(info)
++    validate_backup(data, files)
+     return data, files
+ 
+ 
+-def restore_backup(data, files):
+-    """Сливает копию с текущей базой (ничего не перезаписывает). Возвращает число добавленных сообщений."""
+-    for name, raw in files.items():
+-        if not os.path.exists(abs_path(f"{CACHE_REL}/{name}")):
+-            cache_write(name, raw)
+-    cols = ("id", "peer", "sender", "type", "text", "file_path", "filename", "ts", "status", "is_read", "meta",
+-            "edited", "reactions")
+-    added = 0
+-    for m in data.get("messages") or []:
+-        if not isinstance(m, dict) or not valid_msg_id(m.get("id")):
+-            continue
+-        row = [m.get(c) for c in cols]
+-        cur = store.run(f"INSERT OR IGNORE INTO messages({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
+-                        [x if x is not None else (0 if c in ("status", "is_read", "edited") else None)
+-                         for c, x in zip(cols, row)])
+-        added += cur.rowcount
+-    for c in data.get("chats") or []:
+-        store.run("INSERT OR IGNORE INTO chats(peer, created) VALUES (?, ?)", (c["peer"], c.get("created") or time.time()))
+-    for c in data.get("contacts") or []:
+-        if valid_nick(c.get("nick")) and not store.get_contact(c["nick"]) and c.get("enc_pub") and c.get("sign_pub"):
+-            store.save_contact(c["nick"], c.get("name"), c["enc_pub"], c["sign_pub"], c.get("avatar_path"), c.get("bio"))
+-    for g in data.get("groups") or []:
+-        if not store.get_group(g.get("id", "")):
+-            store.run("INSERT OR IGNORE INTO groups(id, name, owner, members, created, rev) VALUES (?, ?, ?, ?, ?, ?)",
+-                      (g["id"], g["name"], g["owner"], g["members"], g.get("created") or time.time(), g.get("rev") or 0))
+-    for g in data.get("gifs") or []:
+-        store.run("INSERT OR IGNORE INTO gifs(path, ts) VALUES (?, ?)", (g["path"], g.get("ts") or time.time()))
++def restore_backup(data, files, owner=None):
++    """Merge IDs atomically; validate first, retain local messages and pinned keys."""
++    validate_backup(data, files, owner)
++    with store.lock:
++        for c in data.get("contacts", []):
++            old = store.get_contact(c["nick"])
++            if old and (old["enc_pub"] != c["enc_pub"] or old["sign_pub"] != c["sign_pub"]):
++                raise ValueError("Ключ контакта @" + c["nick"] + " отличается от сохранённого")
++        for name, raw in files.items():
++            target = abs_path(f"{CACHE_REL}/{name}")
++            # Existing cache names belong to local history; never overwrite them.
++            if not os.path.exists(target):
++                with open(target, "xb") as f:
++                    f.write(raw)
++        cols = ("id", "peer", "sender", "type", "text", "file_path", "filename", "ts", "status", "is_read", "meta",
++                "edited", "reactions")
++        added = 0
++        with store.db:
++            for m in data.get("messages", []):
++                row = []
++                for c in cols:
++                    value = m.get(c)
++                    if c in ("meta", "reactions") and isinstance(value, dict):
++                        value = json.dumps(value, ensure_ascii=False)
++                    row.append(value if value is not None else (0 if c in ("status", "is_read", "edited") else None))
++                cur = store.db.execute(f"INSERT OR IGNORE INTO messages({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})", row)
++                added += cur.rowcount
++                store.db.execute("INSERT OR IGNORE INTO chats(peer, created) VALUES (?, ?)", (m["peer"], m["ts"]))
++            for c in data.get("chats", []):
++                store.db.execute("INSERT OR IGNORE INTO chats(peer, created) VALUES (?, ?)", (c["peer"], c.get("created") or time.time()))
++            for c in data.get("contacts", []):
++                store.db.execute("INSERT OR IGNORE INTO contacts(nick, name, enc_pub, sign_pub, avatar_path, updated, bio) "
++                                 "VALUES (?, ?, ?, ?, ?, ?, ?)",
++                                 (c["nick"], c.get("name"), c["enc_pub"], c["sign_pub"], c.get("avatar_path"), time.time(), c.get("bio")))
++            for g in data.get("groups", []):
++                members = g["members"] if isinstance(g["members"], str) else json.dumps(g["members"])
++                store.db.execute("INSERT OR IGNORE INTO groups(id, name, owner, members, created, rev) VALUES (?, ?, ?, ?, ?, ?)",
++                                 (g["id"], g["name"], g["owner"], members, g.get("created") or time.time(), g.get("rev") or 0))
++            for g in data.get("gifs", []):
++                store.db.execute("INSERT OR IGNORE INTO gifs(path, ts) VALUES (?, ?)", (g["path"], g.get("ts") or time.time()))
+     return added
+ 
+-
+ # =====================================================================
+ #  MQTT: клиенты и реестр ников (всё блокирующее — вызывать только из фоновых потоков!)
+ # =====================================================================
+@@ -1626,6 +1838,7 @@ DEFAULT_PREFS = {
+     "send_read": True,        # отправлять отметки о прочтении (синие галочки)
+     "time_24h": True,
+     "photo_quality": "standard",  # eco | standard | high
++    "animated_emoji": True,   # короткая локальная анимация, отключается в настройках
+     "big_emoji": True,        # сообщение из 1–3 эмодзи — крупно
+     "downloads_dir": None,
+ }
+@@ -1764,6 +1977,7 @@ def main(page: ft.Page):
+         app_state["fg"] = fg
+         if fg and state.get("screen") == "chat" and state.get("active_peer"):
+             clear_notes(state["active_peer"])
++            page.run_thread(mark_chat_read, state["active_peer"])
+ 
+     def on_lifecycle(e):
+         st = getattr(e, "state", None)
+@@ -1851,6 +2065,8 @@ def main(page: ft.Page):
+     WIDE_MIN = 860
+ 
+     def is_wide():
++        if not is_mobile and state.get("screen") == "chat" and tools_state()["appearance"].get("focus"):
++            return False
+         w, h = page.width or 0, page.height or 0
+         if is_mobile:  # планшет / складной телефон: две панели, но не на телефоне в альбомной ориентации
+             return w >= 900 and h >= 560
+@@ -1962,7 +2178,250 @@ def main(page: ft.Page):
+     def me():
+         return state["user"]["username"]
+ 
++    tools_cache = {"owner": None, "value": None}
++
++    def tools_state():
++        owner = state["user"]["username"] if state.get("user") else ""
++        if tools_cache["owner"] != owner or tools_cache["value"] is None:
++            tools_cache.update(owner=owner, value=ct.ensure_tools(store.kv_get("tools_v1_" + owner)))
++        return tools_cache["value"]
++
++    def tools_options(peer):
++        return ct.chat_options(tools_state(), peer or "")
++
++    def save_tools():
++        if state.get("user"):
++            store.kv_set("tools_v1_" + me(), tools_state())
++
++    def stash_native_draft():
++        field, peer = chat_view.get("input"), chat_view.get("peer")
++        if field is not None and peer and state.get("user"):
++            tools_state().setdefault("drafts", {})[peer] = (field.value or "")[:10000]
++            save_tools()
++
++    def open_tools(peer=None):
++        t = tools_state()
++        opt = tools_options(peer)
++        rows = [store._decode(m) for m in store.all("SELECT * FROM messages" +
++                (" WHERE peer=?" if peer else "") + " ORDER BY ts, id", (peer,) if peer else ())]
++        selected, results = set(), []
++        names = {c["nick"]: display_name(c["nick"]) for c in store.contacts()}
++        names[me()] = display_name(me())
++        def dropdown(label, values, value):
++            return ft.Dropdown(label=label, value=str(value), options=[ft.dropdown.Option(str(k), label) for k, label in values],
++                               text_size=13, color=T["text"], border_color=T["divider"])
++        mode = dropdown("Показывать", [("all", "Все, кроме архива"), ("archive", "Архив"), ("favorites", "Любимые"),
++            ("pinned", "Закреплённые"), ("groups", "Группы"), ("direct", "Личные"), ("unread", "Непрочитанные")], t.get("mode", "all"))
++        order = dropdown("Порядок", [("recent", "Новые сверху"), ("oldest", "Старые сверху"),
++            ("name", "По имени"), ("unread", "Непрочитанные сверху")], t.get("sort", "recent"))
++        folder_filter = text_field(label="Папка-фильтр (пусто — все)", value=t.get("folder", ""), max_length=40)
++        recent = dropdown("Недавние чаты", [(p, display_name(p)) for p in t["recent"] if p in store.chat_peers()], "")
++        def open_recent(e):
++            if recent.value:
++                close_dialog()
++                render_chat_room(recent.value)
++        recent.on_change = open_recent
++        switches = {k: ft.Checkbox(label=label, value=bool(opt.get(k))) for k, label in
++                    [("pinned", "Закрепить"), ("favorite", "Любимый"), ("archived", "В архиве"),
++                     ("unread", "Пометить непрочитанным"), ("muted", "Без уведомлений")]}
++        alias = text_field(label="Личное название", value=opt.get("alias", ""), max_length=80)
++        folder = text_field(label="Папка чата", value=opt.get("folder", ""), max_length=40)
++        color = dropdown("Цвет метки", [("", "Без метки"), ("#78b79c", "Зелёный"), ("#779edb", "Синий"),
++            ("#b68dd4", "Фиолетовый"), ("#dfac68", "Оранжевый")], opt.get("color", ""))
++        notes = text_field(label="Личные заметки", value=opt.get("note", ""), max_length=4000, multiline=True, min_lines=2, max_lines=5)
++        def apply_organization(e):
++            t.update(mode=mode.value, sort=order.value, folder=(folder_filter.value or "").strip())
++            if peer:
++                opt.update({k: c.value for k, c in switches.items()})
++                opt.update(alias=(alias.value or "").strip(), folder=(folder.value or "").strip(),
++                           note=notes.value or "", color=color.value)
++            save_tools()
++            close_dialog()
++            refresh_chats_list()
++        organization = ft.Column([mode, order, folder_filter, recent,
++            *([ft.Row(list(switches.values()), wrap=True), alias, folder, color, notes] if peer else []),
++            primary_button("Сохранить организацию", apply_organization)], spacing=12, scroll=ft.ScrollMode.AUTO)
++        # Full local history: the visible chat page remains paginated separately.
++        query = text_field(label="Текст или имя файла", max_length=200)
++        kind = dropdown("Раздел", [("all", "Все сообщения"), ("bookmarks", "Избранные"), ("image", "Фото / GIF"),
++            ("video", "Видео"), ("voice", "Голосовые"), ("file", "Документы"), ("links", "Ссылки"), ("text", "Текст")], "all")
++        sender = text_field(label="Отправитель @user", max_length=32)
++        after = text_field(label="С даты: ГГГГ-ММ-ДД", max_length=10)
++        before = text_field(label="До даты: ГГГГ-ММ-ДД", max_length=10)
++        stats = ft.Text(size=12, color=T["muted"])
++        result_list = ft.Column(spacing=8)
++        def jump_message(m):
++            close_dialog()
++            render_chat_room(m["peer"])
++            scroll_to_message(m["id"])
++        def toggle_bookmark(mid):
++            if mid in t["bookmarks"]:
++                t["bookmarks"].remove(mid)
++            else:
++                t["bookmarks"].append(mid)
++            save_tools()
++            fill_results()
++        def fill_results():
++            controls = []
++            for m in results[:500]:
++                def choose(e, mid=m["id"]):
++                    selected.add(mid) if e.control.value else selected.discard(mid)
++                body = [ft.Text(display_name(m["sender"]) + " · " + datetime.fromtimestamp(m["ts"]).strftime("%d.%m.%Y %H:%M:%S"),
++                                size=11, color=T["muted"])]
++                if m["type"] in ("image", "gif") and m.get("file_path"):
++                    img = file_image(m["file_path"], width=170, height=100, fit=ft.ImageFit.CONTAIN)
++                    if img:
++                        body.append(img)
++                body.append(ft.Text((m.get("text") or m.get("filename") or m["type"])[:1000], size=13, color=T["text"], selectable=True))
++                for link in ct.message_links(m):
++                    body.append(ft.TextButton(link[:100], url=link))
++                body.append(ft.Row([ft.TextButton("К сообщению", on_click=lambda e, m=m: jump_message(m)),
++                    ft.TextButton("★ Убрать" if m["id"] in t["bookmarks"] else "☆ В избранное",
++                                  on_click=lambda e, mid=m["id"]: toggle_bookmark(mid))], wrap=True))
++                controls.append(ft.Container(content=ft.Row([ft.Checkbox(value=m["id"] in selected, on_change=choose),
++                    ft.Column(body, expand=True, spacing=2)], vertical_alignment=ft.CrossAxisAlignment.START),
++                    bgcolor=T["card"], border_radius=12, padding=8))
++            if len(results) > 500:
++                controls.append(ft.Text("Первые 500 результатов. Уточни фильтр; экспорт включает весь выбор.", size=12, color=T["muted"]))
++            result_list.controls = controls
++            safe_update()
++        def find(e=None):
++            for field in (after, before):
++                if field.value:
++                    try:
++                        datetime.strptime(field.value, "%Y-%m-%d")
++                    except ValueError:
++                        show_notify("Дата: ГГГГ-ММ-ДД", error=True)
++                        return
++            results[:] = ct.filter_messages(rows, t, query.value or "", kind.value, sender.value or "", after.value or "", before.value or "")
++            selected.clear()
++            v = ct.chat_stats(rows)
++            stats.value = f"Найдено: {len(results)} · Всего: {v['messages']} · Медиа: {v['media']} · Ссылок: {v['links']} · Участников: {v['senders']}"
++            fill_results()
++        result_position = {"n": -1}
++        def navigate(delta):
++            if results:
++                result_position["n"] = (result_position["n"] + delta) % len(results)
++                jump_message(results[result_position["n"]])
++        def select_all(e):
++            selected.update(m["id"] for m in results)
++            fill_results()
++        def selected_rows():
++            return [m for m in rows if m["id"] in selected]
++        def copy_selected(e):
++            page.set_clipboard(ct.transcript(selected_rows(), names))
++            show_notify("Выбранное скопировано")
++        def export_text(chosen):
++            if not chosen:
++                return
++            text = ct.transcript(chosen, names)
++            def write():
++                target = downloads_dir()
++                os.makedirs(target, exist_ok=True)
++                dest = unique_path(target, "CatChat-history.txt")
++                with open(dest, "w", encoding="utf-8") as f:
++                    f.write(text)
++                show_notify("TXT сохранён: " + dest)
++            confirm("Экспорт открытого текста", "TXT не зашифрован. Сохранить на своём устройстве?", write,
++                    yes_text="Сохранить", danger=False)
++        def delete_selected(e):
++            if not selected:
++                return
++            ids = set(selected)
++            def remove():
++                for mid in ids:
++                    remove_message_local(mid)
++                t["bookmarks"] = [mid for mid in t["bookmarks"] if mid not in ids]
++                save_tools()
++            confirm("Удалить только здесь?", f"Выбрано: {len(ids)}. У получателей останутся копии.", remove)
++        search = ft.Column([query, kind, sender, ft.Row([ft.Container(after, expand=True), ft.Container(before, expand=True)]),
++            ft.Row([ft.TextButton("Найти", on_click=find), ft.TextButton("← Результат", on_click=lambda e: navigate(-1)),
++                    ft.TextButton("Результат →", on_click=lambda e: navigate(1)), ft.TextButton("Выбрать найденные", on_click=select_all)], wrap=True),
++            stats, ft.Row([ft.TextButton("Копировать выбор", on_click=copy_selected), ft.TextButton("Выбор в TXT", on_click=lambda e: export_text(selected_rows())),
++                          ft.TextButton("Чат в TXT", on_click=lambda e: export_text(rows)), ft.TextButton("Удалить здесь", on_click=delete_selected)], wrap=True),
++            result_list], spacing=10, scroll=ft.ScrollMode.AUTO)
++        kind.on_change = find
++        a = t["appearance"]
++        density = dropdown("Плотность", [("normal", "Обычная"), ("compact", "Компактная"), ("relaxed", "Просторная")], a.get("density", "normal"))
++        font = dropdown("Текст чата", [(14, "Мелкий"), (16, "Обычный"), (18, "Крупный"), (20, "Очень крупный")], opt.get("font", 16))
++        width = dropdown("Ширина сообщений", [(65, "Узкая"), (78, "Обычная"), (92, "Широкая")], a.get("width", 78))
++        look_switches = {k: ft.Checkbox(label=label, value=bool(a.get(k))) for k, label in
++                         [("hideAvatars", "Скрыть аватарки в переписке"), ("focus", "Фокус: скрыть список на ПК"), ("reduceMotion", "Уменьшить анимации")]}
++        def apply_look(e):
++            a.update(density=density.value, width=int(width.value), **{k: c.value for k, c in look_switches.items()})
++            if peer:
++                opt["font"] = int(font.value)
++            stash_native_draft()
++            save_tools()
++            close_dialog()
++            stage.duration = 0 if a.get("reduceMotion") else 200
++            stage.reverse_duration = 0 if a.get("reduceMotion") else 140
++            if state["screen"] == "chat" and state["active_peer"]:
++                render_chat_room(state["active_peer"])
++            else:
++                render_chats_list()
++        template = text_field(label="Новый быстрый ответ", max_length=500)
++        template_list = ft.Column(spacing=4)
++        def insert_template(text):
++            field = chat_view.get("input")
++            if field is not None and peer:
++                field.value = ((field.value or "") + text)[:10000]
++                stash_native_draft()
++                close_dialog()
++                safe_update()
++        def remove_template(index):
++            t["templates"].pop(index)
++            save_tools()
++            show_templates()
++            safe_update()
++        def show_templates():
++            template_list.controls = [ft.Row([ft.TextButton(text, on_click=lambda e, text=text: insert_template(text), expand=True),
++                ft.IconButton(icon=ft.Icons.CLOSE, tooltip="Убрать ответ", on_click=lambda e, i=i: remove_template(i))])
++                for i, text in enumerate(t["templates"])]
++        def add_template(e):
++            text = (template.value or "").strip()
++            if text and text not in t["templates"] and len(t["templates"]) < 30:
++                t["templates"].append(text)
++                template.value = ""
++                save_tools()
++                show_templates()
++                safe_update()
++        show_templates()
++        look = ft.Column([density, font, width, *look_switches.values(), primary_button("Применить вид", apply_look),
++                          ft.Text("Быстрые ответы", size=18, color=T["text"]), template,
++                          ft.TextButton("Сохранить ответ", on_click=add_template), template_list,
++                          ft.Text("Вставка не отправляет сообщение.", size=12, color=T["muted"])], spacing=10, scroll=ft.ScrollMode.AUTO)
++        tabs = ft.Tabs(tabs=[ft.Tab(text="Чаты", content=organization), ft.Tab(text="Медиа и поиск", content=search),
++                            ft.Tab(text="Вид и ответы", content=look)], selected_index=0, expand=True)
++        open_dialog(ft.AlertDialog(title=ft.Text("Пространство чата" if peer else "Мои чаты"),
++            content=ft.Container(content=ft.Column([ft.Text("Личные настройки — только на этом устройстве.", size=12, color=T["muted"]), tabs], expand=True),
++                                 width=min(700, (page.width or 420)-48), height=min(620, max(280, (page.height or 750)-170))),
++            actions=[ft.TextButton("Закрыть", on_click=lambda e: close_dialog())]))
++        find()
++
++    def toggle_message_bookmark(mid):
++        t = tools_state()
++        if mid in t["bookmarks"]:
++            t["bookmarks"].remove(mid)
++        else:
++            t["bookmarks"].append(mid)
++        save_tools()
++        show_notify("Избранное обновлено")
++
++    def show_message_details(m):
++        reactions = "\n".join(em + " " + display_name(who) for who, em in (m.get("reactions") or {}).items()) or "Нет"
++        size = os.path.getsize(abs_path(m["file_path"])) if m.get("file_path") and os.path.isfile(abs_path(m["file_path"])) else 0
++        open_dialog(ft.AlertDialog(title=ft.Text("Подробности сообщения"), content=ft.Column([
++            ft.Text("Автор: " + display_name(m["sender"]), selectable=True),
++            ft.Text(datetime.fromtimestamp(m["ts"]).strftime("%d.%m.%Y %H:%M:%S")),
++            ft.Text("ID: " + m["id"], selectable=True), ft.Text("Тип: " + m["type"] + " · Статус: " + str(m.get("status", ""))),
++            ft.Text((m.get("filename") or "Без вложения") + f" · {size} байт"), ft.Text("Реакции:\n" + reactions),
++        ], width=320, tight=True, scroll=ft.ScrollMode.AUTO), actions=[ft.TextButton("Закрыть", on_click=lambda e: close_dialog())]))
++
+     def display_name(nick):
++        alias = tools_options(nick).get("alias") if state.get("user") else None
++        if alias:
++            return alias
+         if isinstance(nick, str) and nick.startswith("#"):
+             g = store.get_group(nick[1:])
+             return g["name"] if g else "Группа"
+@@ -2522,6 +2981,28 @@ def main(page: ft.Page):
+             show_notify(f"⚠ У {display_name(nick)} изменился ключ шифрования! Сверь отпечатки.", error=True)
+         update_peer_ui(nick)
+ 
++    def apply_own_profile(profile):
++        u, ident = state.get("user"), state.get("identity")
++        if not u or not ident or not own_profile_is_current(profile, u, ident):
++            return False
++        old = u.get("avatar_path")
++        avatar = store_contact_avatar(me(), profile.get("avatar_b64"), old) if profile.get("avatar_b64") else None
++        u.update(name=profile["name"], bio=str(profile.get("bio") or "")[:BIO_MAX], avatar_path=avatar,
++                 profile_ts=profile.get("ts", 0), profile_rev=profile.get("profile_rev", 0),
++                 hide_search=bool((profile.get("privacy") or {}).get("hide_search")))
++        for field in ("auth", "key_blob"):
++            if isinstance(profile.get(field), dict):
++                u[field] = profile[field]
++        save_user()
++        if old and old != avatar:
++            cache_remove(old)
++        photo = ui.get("self_photo")
++        if photo is not None:
++            photo.content = make_avatar_widget(me(), avatar, radius=34)
++        refresh_chats_list()
++        safe_update()
++        return True
++
+     def heal_own_profile(payload):
+         """Пароль брокера общий, поэтому кто угодно может стереть или подменить запись в реестре.
+         Мы подписаны на свой профиль: если там пусто или чужой ключ — сразу публикуем свой заново."""
+@@ -2531,11 +3012,15 @@ def main(page: ft.Page):
+         if payload:
+             try:
+                 prof = json.loads(payload.decode("utf-8"))
+-                ok = (isinstance(prof, dict) and prof.get("sign_pub") == state["identity"]["sign_pub"]
+-                      and verify_profile(prof))
++                ok = (isinstance(prof, dict) and prof.get("username") == me()
++                      and prof.get("enc_pub") == state["identity"]["enc_pub"]
++                      and prof.get("sign_pub") == state["identity"]["sign_pub"] and verify_profile(prof))
+             except Exception:
+                 ok = False
+-        if ok or time.time() - state.get("heal_ts", 0) < 20:
++        if ok:
++            apply_own_profile(prof)
++            return
++        if time.time() - state.get("heal_ts", 0) < 20:
+             return
+         state["heal_ts"] = time.time()
+         if publish_profile():
+@@ -2594,7 +3079,7 @@ def main(page: ft.Page):
+ 
+     def system_notify(peer, title, body, sender=None, force=False):
+         """Системное уведомление (шторка / «тост»). Внутри приложения полосок снизу больше не показываем."""
+-        if notifier is None or not prefs.get("notify", True):
++        if notifier is None or not prefs.get("notify", True) or tools_options(peer).get("muted"):
+             return
+         if app_state["fg"] and not force:
+             if state["screen"] == "chat" and state["active_peer"] == peer:
+@@ -2827,10 +3312,11 @@ def main(page: ft.Page):
+             keep["group"] = gid
+ 
+         is_open = state["screen"] == "chat" and state["active_peer"] == peer
++        is_read = chat_is_readable(state, chat_view, app_state, peer)
+         new_chat = store.ensure_chat(peer)
+         msg = {"id": msg_id, "peer": peer, "sender": sender, "type": mtype, "text": text,
+                "file_path": file_path, "filename": filename, "ts": time.time(), "status": ST_SENT,
+-               "is_read": 1 if is_open else 0, "meta": keep, "edited": 0, "reactions": {}}
++               "is_read": 1 if is_read else 0, "meta": keep, "edited": 0, "reactions": {}}
+         store.add_message(msg)
+         if new_chat and not gid:
+             subscribe_peer(sender)
+@@ -2838,8 +3324,11 @@ def main(page: ft.Page):
+         send_ack(sender, msg_id, "delivered")
+         if is_open and chat_view["list"] is not None:
+             append_bubble(msg)
+-            if prefs.get("send_read", True):
++            if is_read and prefs.get("send_read", True):
+                 send_ack(sender, msg_id, "read")
++            if not is_read:
++                update_title()
++                notify_incoming(peer, sender, msg)
+         else:
+             notify_incoming(peer, sender, msg)
+             refresh_chats_list()
+@@ -3249,7 +3738,8 @@ def main(page: ft.Page):
+         w = page.width or 420
+         if is_wide() and state["screen"] == "chat":
+             w -= left_width() + 1  # чат занимает только правую часть окна
+-        return int(max(48, w - 600, w * 0.22))
++        width = max(65, min(92, int(tools_state()["appearance"].get("width", 78))))
++        return int(max(24, w - 700, w * (1 - width / 100)))
+ 
+     def date_chip(ts):
+         return ft.Row([ft.Container(
+@@ -3269,7 +3759,7 @@ def main(page: ft.Page):
+             return wrap
+         is_me = (m["sender"] == me())
+         meta = m.get("meta") if isinstance(m.get("meta"), dict) else {}
+-        fs = int(appearance.get("font_size") or 15)
++        fs = int(tools_options(m["peer"]).get("font") or appearance.get("font_size") or 15)
+         fg = T["bubble_out_text"] if is_me else T["text"]
+         meta_color = ft.Colors.with_opacity(0.6, fg)
+         accent_line = "#FFFFFF" if is_me and T["dark"] else T["accent"]
+@@ -3332,6 +3822,8 @@ def main(page: ft.Page):
+             txt = m.get("text") or ""
+             big = prefs.get("big_emoji", True) and is_emoji_only(txt)
+             content_widget = ft.Text(txt, size=fs * 2.6 if big else fs, color=fg, selectable=True)
++            if big and prefs.get("animated_emoji", True) and not tools_state()["appearance"].get("reduceMotion"):
++                content_widget = AnimatedEmoji(content_widget)
+ 
+         top = []
+         if is_group(m["peer"]) and not is_me:  # в группе подписываем автора входящих
+@@ -3403,7 +3895,7 @@ def main(page: ft.Page):
+         # переносится по ширине окна. Раньше ширина была жёстко 260 px, и на ПК длинные сообщения были «столбиком».
+         pad = bubble_side_pad()
+         row = [bubble]
+-        if is_group(m["peer"]) and not is_me:
++        if is_group(m["peer"]) and not is_me and not tools_state()["appearance"].get("hideAvatars"):
+             row = [ft.Container(content=make_avatar_widget(m["sender"], avatar_path_of(m["sender"]), radius=15),
+                                 on_click=lambda e, n=m["sender"]: open_profile(n), margin=ft.margin.only(right=6)),
+                    ft.Column([bubble], spacing=0, expand=True, horizontal_alignment=ft.CrossAxisAlignment.START)]
+@@ -3437,7 +3929,7 @@ def main(page: ft.Page):
+         lst, peer = chat_view.get("list"), chat_view.get("peer")
+         if lst is None or state["screen"] != "chat" or chat_view.get("oldest_ts") is None:
+             return False
+-        older = store.messages(peer, count, before=chat_view["oldest_ts"])
++        older = store.messages(peer, count, before=(chat_view["oldest_ts"], chat_view["oldest_id"]))
+         if lst.controls and getattr(lst.controls[0], "data", None) == "older":
+             lst.controls.pop(0)
+         if not older:
+@@ -3456,10 +3948,14 @@ def main(page: ft.Page):
+         if len(older) >= count:
+             head.insert(0, older_button())
+         lst.controls[0:0] = head
++        anchor_id = chat_view.get("oldest_id")
+         chat_view["oldest_ts"] = older[0]["ts"]
++        chat_view["oldest_id"] = older[0]["id"]
+         chat_view["first_day"] = day_key(older[0]["ts"])
+-        lst.auto_scroll = False  # иначе список прыгнет в самый низ
++        lst.auto_scroll = False
++        chat_view["at_bottom"] = False
+         if update:
++            stage_chat_scroll(lst, key=anchor_id)
+             safe_update()
+         return True
+ 
+@@ -3474,7 +3970,7 @@ def main(page: ft.Page):
+             show_notify("Сообщение не найдено (возможно, удалено)")
+             return
+         try:
+-            lst.scroll_to(key=msg_id, duration=350)
++            lst.scroll_to(key=msg_id, duration=0 if tools_state()["appearance"].get("reduceMotion") else 350)
+         except Exception:
+             pass
+ 
+@@ -3628,7 +4124,12 @@ def main(page: ft.Page):
+                                          bgcolor=ft.Colors.with_opacity(0.25, T["accent"]) if em == my_r else None,
+                                          on_click=act(lambda x=em: toggle_reaction(m["id"], x)))
+                             for em in REACTIONS], wrap=True, spacing=2, alignment=ft.MainAxisAlignment.CENTER)
+-        items = []
++        items = [
++            item(ft.Icons.STAR_OUTLINE, "Избранное: добавить / убрать", lambda: toggle_message_bookmark(m["id"])),
++            item(ft.Icons.INFO_OUTLINE, "Подробности и реакции", lambda: show_message_details(m)),
++            item(ft.Icons.FORMAT_QUOTE, "Копировать цитату с автором", lambda: page.set_clipboard(ct.transcript([m], {m["sender"]: display_name(m["sender"])}))),
++            item(ft.Icons.TUNE_ROUNDED, "Выбор сообщений и поиск", lambda: open_tools(m["peer"])),
++        ]
+         if can_send:
+             items.append(item(ft.Icons.REPLY_ROUNDED, "Ответить", lambda: start_reply(m["id"])))
+         if m["type"] == "text":
+@@ -3699,25 +4200,29 @@ def main(page: ft.Page):
+             actions=[ft.TextButton("Отмена", on_click=lambda e: close_dialog())]))
+ 
+     def append_bubble(msg):
+-        with render_lock:  # входящее приходит из фонового потока — не мешаем перерисовке экрана
++        with render_lock:
+             lst = chat_view["list"]
+             if lst is None or state["screen"] != "chat" or chat_view.get("peer") != msg["peer"]:
+                 return
++            follow = chat_view.get("at_bottom", True) or msg["sender"] == me()
+             d = day_key(msg["ts"])
+             if d != chat_view.get("last_day"):
+                 lst.controls.append(date_chip(msg["ts"]))
+                 chat_view["last_day"] = d
+             lst.controls.append(build_bubble(msg))
++            if follow:
++                stage_chat_scroll(lst)
++                chat_view["at_bottom"] = True
++            jump = chat_view.get("jump")
++            if jump is not None:
++                jump.visible = not follow
+             safe_update()
+-            if not lst.auto_scroll:
+-                try:
+-                    lst.scroll_to(offset=-1, duration=250)
+-                except Exception:
+-                    pass
+         if is_wide():
+-            refresh_chats_list()  # превью последнего сообщения в левой колонке
++            refresh_chats_list()
+ 
+     def mark_chat_read(peer):
++        if not chat_is_readable(state, chat_view, app_state, peer):
++            return
+         rows = store.unread_incoming(peer, me())
+         if prefs.get("send_read", True):
+             for r in rows:
+@@ -3808,6 +4313,10 @@ def main(page: ft.Page):
+ 
+     @locked
+     def render_chat_room(peer_nick):
++        stash_native_draft()
++        ct.visit_chat(tools_state(), peer_nick)
++        tools_options(peer_nick)["unread"] = False
++        save_tools()
+         close_layer(update=False)
+         state["screen"] = "chat"
+         state["active_peer"] = peer_nick
+@@ -3815,11 +4324,14 @@ def main(page: ft.Page):
+         page.floating_action_button = None
+         fs = int(appearance.get("font_size") or 15)
+ 
+-        chat_list = ft.ListView(expand=True, spacing=6, auto_scroll=True,
++        density = tools_state()["appearance"].get("density", "normal")
++        chat_list = ft.ListView(expand=True, spacing={"compact": 3, "normal": 6, "relaxed": 12}.get(density, 6), auto_scroll=False,
++                                on_scroll_interval=150,
+                                 padding=ft.padding.symmetric(horizontal=10, vertical=12))
++        stage_chat_scroll(chat_list)
+         stop_voice()
+         chat_view.update({"list": chat_list, "peer": peer_nick, "ticks": {}, "last_day": None, "bubbles": {},
+-                          "voice_ui": {}, "mode": None, "mode_msg": None})
++                          "voice_ui": {}, "mode": None, "mode_msg": None, "at_bottom": True})
+         grp = group_of(peer_nick)
+         can_send = peer_recipients(peer_nick) is not None
+         msgs = store.messages(peer_nick, HISTORY_PAGE)
+@@ -3830,6 +4342,7 @@ def main(page: ft.Page):
+                 chat_view["last_day"] = d
+             chat_list.controls.append(build_bubble(m))
+         chat_view["oldest_ts"] = msgs[0]["ts"] if msgs else None
++        chat_view["oldest_id"] = msgs[0]["id"] if msgs else None
+         chat_view["first_day"] = day_key(msgs[0]["ts"]) if msgs else None
+         if len(msgs) >= HISTORY_PAGE:
+             chat_list.controls.insert(0, older_button())
+@@ -3845,13 +4358,42 @@ def main(page: ft.Page):
+                 bgcolor=ft.Colors.with_opacity(0.35, "black"), border_radius=18, padding=20,
+                 margin=ft.margin.only(top=60, left=40, right=40)))
+ 
++        def jump_latest(e=None):
++            if chat_view.get("list") is not chat_list:
++                return
++            chat_view["at_bottom"] = True
++            stage_chat_scroll(chat_list)
++            jump_button.visible = False
++            safe_update()
++            page.run_thread(mark_chat_read, peer_nick)
++
++        jump_button = ft.TextButton("К последним сообщениям ↓", visible=False, on_click=jump_latest)
++        chat_view["jump"] = jump_button
++
++        def on_chat_scroll(e):
++            if chat_view.get("list") is not chat_list or state.get("active_peer") != peer_nick:
++                return
++            bottom = scroll_is_at_bottom(e.pixels, e.max_scroll_extent)
++            changed = bottom != chat_view.get("at_bottom", True)
++            chat_view["at_bottom"] = bottom
++            jump_button.visible = not bottom
++            if changed:
++                safe_update()
++                if bottom:
++                    page.run_thread(mark_chat_read, peer_nick)
++
++        chat_list.on_scroll = on_chat_scroll
++        draft_count = ft.Text(size=10, color=T["muted"])
+         msg_input = ft.TextField(
++            value=tools_state().get("drafts", {}).get(peer_nick, ""), max_length=10000,
+             hint_text="Сообщение" if prefs.get("enter_sends", True) else "Сообщение (Ctrl+Enter — отправить)",
+             expand=True, multiline=True, min_lines=1, max_lines=6, shift_enter=bool(prefs.get("enter_sends", True)),
+             border=ft.InputBorder.NONE, text_size=fs, color=T["text"], cursor_color=T["accent"],
+             hint_style=ft.TextStyle(color=T["faint"]),
+             content_padding=ft.padding.symmetric(horizontal=4, vertical=12))
+ 
++        chat_view["input"] = msg_input
++        draft_count.value = f"{len(msg_input.value or '')} / 10000"
+         # ---- режим ответа / правки (полоска над полем ввода)
+         mode_title = ft.Text("", size=13, weight=ft.FontWeight.BOLD, color=T["accent"], max_lines=1)
+         mode_text = ft.Text("", size=12, color=T["muted"], max_lines=1, overflow=ft.TextOverflow.ELLIPSIS)
+@@ -3903,6 +4445,8 @@ def main(page: ft.Page):
+                 return
+             if send_outgoing(peer_nick, "text", text=text, meta=take_reply_meta()):
+                 msg_input.value = ""
++                stash_native_draft()
++                draft_count.value = "0 / 10000"
+                 set_mode(None)
+                 safe_update()
+                 try:
+@@ -3911,6 +4455,9 @@ def main(page: ft.Page):
+                     pass
+ 
+         def on_typing(e):
++            draft_count.value = f"{len(msg_input.value or '')} / 10000"
++            stash_native_draft()
++            safe_update()
+             if (msg_input.value or "").strip():
+                 send_typing(peer_nick)
+ 
+@@ -4094,9 +4641,9 @@ def main(page: ft.Page):
+                          ink=True),
+         ], spacing=8, vertical_alignment=ft.CrossAxisAlignment.END)
+         if can_send:
+-            composer_body = [emoji_panel, mode_bar, input_row, rec_row]
++            composer_body = [ft.TextButton("Пространство чата", on_click=lambda e: open_tools(peer_nick)), jump_button, emoji_panel, mode_bar, input_row, rec_row, draft_count]
+         else:
+-            composer_body = [ft.Container(content=ft.Text("Ты больше не участник этой группы", color=T["muted"],
++            composer_body = [jump_button, ft.Container(content=ft.Text("Ты больше не участник этой группы", color=T["muted"],
+                                                           text_align=ft.TextAlign.CENTER), padding=12,
+                                           alignment=ft.alignment.center)]
+         composer = ft.Container(
+@@ -4738,7 +5285,8 @@ def main(page: ft.Page):
+         u, ident = state["user"], state["identity"]
+         p = {"v": 3, "username": u["username"], "name": u["name"], "auth": u["auth"],
+              "enc_pub": ident["enc_pub"], "sign_pub": ident["sign_pub"], "key_blob": u["key_blob"],
+-             "privacy": {"hide_search": bool(u.get("hide_search"))}, "ts": int(time.time())}
++             "privacy": {"hide_search": bool(u.get("hide_search"))}, "ts": u.get("profile_ts") or int(time.time()),
++             "profile_rev": u.get("profile_rev") or 0}
+         if u.get("terms_version"):
+             p["terms"] = {"v": u["terms_version"], "ts": u.get("terms_accepted_at")}
+         if u.get("bio"):
+@@ -4750,6 +5298,9 @@ def main(page: ft.Page):
+         return sign_profile(p, ident)
+ 
+     def publish_profile():
++        state["user"]["profile_ts"] = int(time.time())
++        state["user"]["profile_rev"] = max(int(time.time() * 1000), int(profile_clock(state["user"])) + 1)
++        save_user()
+         return claim_profile(build_registry_profile())
+ 
+     # ------------------------------------------------------------ соглашение
+@@ -5020,8 +5571,20 @@ def main(page: ft.Page):
+         ]
+ 
+     # ---------------- профиль
++    def refresh_own_profile(e=None):
++        def work():
++            result = fetch_profiles([me()])
++            profile = result.get(me()) if isinstance(result, dict) else None
++            if not profile or not apply_own_profile(profile):
++                show_notify("Не удалось получить проверенный профиль", error=True)
++            else:
++                rerender_settings("profile")
++                show_notify("Профиль обновлён с другого устройства")
++        page.run_thread(work)
++
+     def settings_profile():
+         u = state["user"]
++        opened_revision = profile_clock(u)
+ 
+         def handle_avatar(path):
+             data = compress_image_bytes(path, max_size=512, quality=82)
+@@ -5055,6 +5618,9 @@ def main(page: ft.Page):
+         save_btn = primary_button("Сохранить", icon=ft.Icons.CHECK)
+ 
+         def save(e=None):
++            if profile_clock(u) != opened_revision:
++                show_notify("Профиль изменён на другом устройстве. Открой настройки заново.", error=True)
++                return
+             new_name = (name_field.value or "").strip()
+             new_bio = (bio_field.value or "").strip()[:BIO_MAX]
+             if not new_name:
+@@ -5084,6 +5650,7 @@ def main(page: ft.Page):
+ 
+         has_photo = bool(u.get("avatar_path"))
+         return [
++            ft.TextButton("Обновить профиль с другого устройства", on_click=refresh_own_profile),
+             ft.Container(content=ft.Column([
+                 ft.Container(content=make_avatar_widget(u["username"], u.get("avatar_path"), radius=56),
+                              on_click=lambda e: open_image(u["avatar_path"], fname="avatar.jpg",
+@@ -5217,6 +5784,9 @@ def main(page: ft.Page):
+                 switch_row(ft.Icons.EMOJI_EMOTIONS_OUTLINED, "Крупные эмодзи",
+                            "Сообщение из 1–3 эмодзи — большим размером", prefs.get("big_emoji", True),
+                            toggle_pref("big_emoji"), "#FFB300"),
++                switch_row(ft.Icons.EMOJI_EMOTIONS_OUTLINED, "Анимированные смайлики",
++                           "Две короткие пульсации вместо постоянного движения",
++                           prefs.get("animated_emoji", True), toggle_pref("animated_emoji"), "#FFB300"),
+                 nav_row(ft.Icons.FORMAT_SIZE, "Размер шрифта и фон чата", "Настраивается в «Оформлении»",
+                         lambda e: render_appearance_screen(), "#8E6CEF"),
+             ]),
+@@ -5548,7 +6118,10 @@ def main(page: ft.Page):
+         def picked(path, name):
+             try:
+                 with open(path, "rb") as f:
+-                    blob = f.read()
++                    blob = f.read(BACKUP_MAX_BYTES + 1)
++                if len(blob) > BACKUP_MAX_BYTES:
++                    show_notify("Копия слишком большая (до 50 МБ)", error=True)
++                    return
+             except Exception:
+                 show_notify("Не удалось прочитать файл", error=True)
+                 return
+@@ -5569,7 +6142,11 @@ def main(page: ft.Page):
+                 if data.get("owner") != me():
+                     fail(f"Это копия другого аккаунта (@{data.get('owner')})")
+                     return
+-                added = restore_backup(data, files)
++                try:
++                    added = restore_backup(data, files, owner=me())
++                except (ValueError, OSError, sqlite3.Error) as exc:
++                    fail(str(exc) if isinstance(exc, ValueError) else "Не удалось сохранить копию. Проверь свободное место.")
++                    return
+                 close_dialog()
+                 show_notify(f"Восстановлено сообщений: {added}")
+                 rerender_settings("data")
+@@ -6170,6 +6747,7 @@ def main(page: ft.Page):
+ 
+     @locked
+     def render_chats_list():
++        stash_native_draft()
+         close_layer(update=False)
+         state["screen"] = "chats"
+         state["active_peer"] = None
+@@ -6202,7 +6780,7 @@ def main(page: ft.Page):
+     def build_chats_pane():
+         """Колонка со списком чатов (шапка, поиск, истории, чаты). На ПК — левая часть окна."""
+         wide = is_wide()
+-        compact = not is_mobile  # ПК: плотные строки как в Telegram Desktop; телефон: чуть крупнее под палец
++        compact = tools_state()["appearance"].get("density") == "compact" or (not is_mobile and tools_state()["appearance"].get("density") != "relaxed")  # ПК: плотные строки как в Telegram Desktop; телефон: чуть крупнее под палец
+         # размеры строки списка: (радиус аватарки, имя, превью, отступ по вертикали, расстояние между строками)
+         av_r, name_fs, prev_fs, pad_v, row_gap = (24, 15, 13, 6, 1) if compact else (25, 16, 14, 7, 0)
+         net = str(state["net"])  # сразу рисуем реальное состояние, а не «красную точку» до первого события сети
+@@ -6257,6 +6835,7 @@ def main(page: ft.Page):
+                        ft.Row([net_dot, net_label], spacing=6, vertical_alignment=ft.CrossAxisAlignment.CENTER)],
+                       spacing=0, expand=True),
+             icon_btn(ft.Icons.SEARCH, toggle_search, "Поиск по чатам"),
++            icon_btn(ft.Icons.TUNE_ROUNDED, lambda e: open_tools(), "Мои чаты и поиск"),
+             icon_btn(ft.Icons.PALETTE_OUTLINED, lambda e: render_appearance_screen(), "Оформление"),
+             icon_btn(ft.Icons.SETTINGS_OUTLINED, lambda e: render_settings_screen(), "Настройки"),
+         ])
+@@ -6367,7 +6946,8 @@ def main(page: ft.Page):
+                 preview = f"{display_name(last['sender'])}: {preview}"
+             elif last and is_group(peer) and last["sender"] == me_nick:
+                 preview = f"Ты: {preview}"
+-            n = unread.get(peer, 0)
++            opt = tools_options(peer)
++            n = max(unread.get(peer, 0), int(bool(opt.get("unread"))))
+             meta_row = [ft.Text(fmt_list_time(ts) if last else "", size=12,
+                                 color=T["accent"] if n else T["muted"])]
+             preview_row = []
+@@ -6399,7 +6979,7 @@ def main(page: ft.Page):
+                                  on_click=lambda e, p=peer: open_profile(p), border_radius=28,
+                                  tooltip="Профиль"),
+                     ft.Column([
+-                        ft.Row([ft.Text(display_name(peer), weight=ft.FontWeight.BOLD, size=name_fs,
++                        ft.Row([ft.Text(("⌁ " if opt.get("pinned") else "") + ("☆ " if opt.get("favorite") else "") + display_name(peer), weight=ft.FontWeight.BOLD, size=name_fs,
+                                         expand=True, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS, color=T["text"]),
+                                 *meta_row], spacing=6),
+                         ft.Row(preview_row, spacing=4),
+@@ -6407,19 +6987,24 @@ def main(page: ft.Page):
+                 ], spacing=10 if compact else 12),
+                 padding=ft.padding.symmetric(horizontal=8, vertical=pad_v),
+                 border_radius=12, data="sel" if selected else None,
++                border=ft.border.only(left=ft.BorderSide(3, opt["color"])) if re.fullmatch(r"#[a-fA-F0-9]{6}", opt.get("color") or "") else None,
+                 bgcolor=sel_bg if selected else (ft.Colors.with_opacity(0.82, T["card"]) if on_wall else None),
+                 ink=is_mobile, animate=ft.Animation(150, ft.AnimationCurve.EASE_OUT),
+                 on_click=lambda e, p=peer: render_chat_room(p),
+-                on_long_press=lambda e, p=peer: ask_delete_chat(p),
++                on_long_press=lambda e, p=peer: open_tools(p),
+                 on_hover=hover)
+-            return ft.GestureDetector(content=item, on_secondary_tap=lambda e, p=peer: ask_delete_chat(p))
++            return ft.GestureDetector(content=item, on_secondary_tap=lambda e, p=peer: open_tools(p))
+ 
+         def fill_list():
+             flt = (state.get("chat_filter") or "").strip().lower()
+             controls = []
+-            for ts, peer, last in items:
+-                if flt and flt not in display_name(peer).lower() and flt not in peer:
+-                    continue
++            t = tools_state()
++            ordered = ct.filter_chats([p for _, p, _ in items], t,
++                {p: display_name(p) for _, p, _ in items}, unread, {p: ts for ts, p, _ in items},
++                flt, t.get("mode", "all"), t.get("folder", ""), t.get("sort", "recent"))
++            by_peer = {p: (ts, last) for ts, p, last in items}
++            for peer in ordered:
++                ts, last = by_peer[peer]
+                 controls.append(chat_item(ts, peer, last))
+             if not items:
+                 controls.append(ft.Container(
+@@ -7158,6 +7743,7 @@ def main(page: ft.Page):
+                              "key_blob": existing["key_blob"], "hide_online": False,
+                              "hide_search": bool(existing.get("privacy", {}).get("hide_search")),
+                              "avatar_path": avatar, "bio": str(existing.get("bio") or "")[:BIO_MAX],
++                             "profile_ts": existing.get("ts", 0), "profile_rev": existing.get("profile_rev", 0),
+                              "terms_version": (existing.get("terms") or {}).get("v"),
+                              "terms_accepted_at": (existing.get("terms") or {}).get("ts")}
+             if needs_kdf_upgrade(existing.get("auth")) or needs_kdf_upgrade(existing.get("key_blob")):
+@@ -7507,4 +8093,5 @@ def safe_main(page: ft.Page):
+             traceback.print_exc()
+ 
+ 
+-ft.app(target=safe_main)
++if __name__ == "__main__":
++    ft.app(target=safe_main)
+diff --git a/chat_tools.py b/chat_tools.py
+new file mode 100644
+index 0000000..d255962
+--- /dev/null
++++ b/chat_tools.py
+@@ -0,0 +1,106 @@
++"""CatChat 1.0.0 local organization/search tools. No networking or account keys.
++Native state uses the existing device SQLite; web state uses its encrypted vault.
++Nothing here claims cross-device history/settings synchronization.
++"""
++import json
++import re
++from datetime import datetime
++
++FEATURES = [
++    "Закрепление чатов", "Любимые чаты", "Архивирование чатов", "Фильтр архива", "Фильтр любимых",
++    "Фильтр закреплённых", "Фильтр групп", "Фильтр личных чатов", "Пометка непрочитанным", "Без звука для чата",
++    "Локальные названия чатов", "Личные заметки к чату", "Цветовая метка чата", "Папка чата", "Фильтр по папке",
++    "Сортировка по имени", "Сортировка по непрочитанным", "Старые чаты первыми", "Недавно открытые чаты",
++    "Избранные сообщения", "Поиск по избранным", "Галерея фотографий", "Галерея видео", "Список голосовых",
++    "Каталог документов", "Каталог ссылок", "Фильтр типа сообщения", "Фильтр отправителя", "Поиск от даты",
++    "Поиск до даты", "Расширенный поиск текста и имён файлов", "Переход к результату", "Копировать цитату с автором",
++    "Кто поставил реакции", "Подробности сообщения", "Выбор нескольких сообщений", "Копировать выбранное",
++    "Экспорт выбранного в TXT", "Удаление выбранного только здесь", "Экспорт чата в TXT", "Сохранение быстрых ответов",
++    "Вставка быстрых ответов", "Статистика переписки", "Плотность интерфейса", "Размер текста для чата",
++    "Ширина сообщений", "Скрытие аватарок в переписке", "Режим фокуса", "Уменьшение анимаций", "Счётчик черновика",
++]
++
++
++def ensure_tools(value=None):
++    value = value if isinstance(value, dict) else {}
++    for key, default in (("chats", {}), ("bookmarks", []), ("templates", []), ("recent", []), ("appearance", {})):
++        if not isinstance(value.get(key), type(default)):
++            value[key] = default
++    return value
++
++
++def chat_options(tools, peer):
++    tools = ensure_tools(tools)
++    if not isinstance(tools["chats"].get(peer), dict):
++        tools["chats"][peer] = {}
++    return tools["chats"][peer]
++
++
++def visit_chat(tools, peer):
++    tools = ensure_tools(tools)
++    tools["recent"] = ([peer] + [p for p in tools["recent"] if p != peer])[:12]
++
++
++def filter_chats(peers, tools, names, unread, latest, query="", mode="all", folder="", sort="recent"):
++    def options(p):
++        return chat_options(tools, p)
++    def visible(p):
++        o = options(p)
++        if query.lower() not in (names.get(p, p) + " " + p + " " + o.get("alias", "")).lower():
++            return False
++        if bool(o.get("archived")) != (mode == "archive"):
++            return False
++        return ((mode != "favorites" or o.get("favorite")) and (mode != "pinned" or o.get("pinned"))
++                and (mode != "groups" or p.startswith("#")) and (mode != "direct" or not p.startswith("#"))
++                and (mode != "unread" or unread.get(p, 0) or o.get("unread"))
++                and (not folder or o.get("folder", "").lower() == folder.lower()))
++    def key(p):
++        o = options(p)
++        value = ((o.get("alias") or names.get(p, p)).lower() if sort == "name"
++                 else -max(unread.get(p, 0), int(bool(o.get("unread")))) if sort == "unread"
++                 else latest.get(p, 0) if sort == "oldest" else -latest.get(p, 0))
++        return (not bool(o.get("pinned")), value, p)
++    return sorted([p for p in peers if visible(p)], key=key)
++
++
++def message_sender(m):
++    return m.get("sender") or m.get("from") or ""
++
++
++def message_links(m):
++    return re.findall(r"https?://[^\s<>\"']+", m.get("text") or "")[:50]
++
++
++def filter_messages(messages, tools, query="", kind="all", sender="", after="", before=""):
++    result = []
++    for m in messages:
++        day = datetime.fromtimestamp(m["ts"]).strftime("%Y-%m-%d")
++        if ((query and query.lower() not in ((m.get("text") or "") + " " + (m.get("filename") or "")).lower())
++                or (sender and sender.lower().lstrip("@") not in message_sender(m).lower())
++                or (after and day < after) or (before and day > before)):
++            continue
++        if kind == "bookmarks" and m["id"] not in tools["bookmarks"]:
++            continue
++        if kind == "links" and not message_links(m):
++            continue
++        if kind not in ("all", "bookmarks", "links") and m["type"] not in (
++                ("image", "gif") if kind == "image" else (kind,)):
++            continue
++        result.append(m)
++    return result
++
++
++def transcript(messages, names=None):
++    names = names or {}
++    lines = []
++    for m in messages:
++        sender = message_sender(m)
++        stamp = datetime.fromtimestamp(m["ts"]).strftime("%Y-%m-%d %H:%M:%S")
++        text = m.get("text") or ("[" + m["type"] + "] " + (m.get("filename") or ""))
++        lines.append(f"[{stamp}] {names.get(sender, sender)}: {text}")
++    return "\n\n".join(lines)
++
++
++def chat_stats(messages):
++    return dict(messages=len(messages), media=sum(m["type"] in ("image", "gif", "video", "voice", "file") for m in messages),
++                links=sum(len(message_links(m)) for m in messages), senders=len({message_sender(m) for m in messages}))

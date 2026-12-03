@@ -4,16 +4,16 @@ export const installers = [
   {
     platform: "Android",
     format: "APK",
-    version: "0.9.1",
-    size: "115 МБ",
-    url: "https://github.com/marinaeska0619-oss/catchat/releases/download/catchat-downloads-v1/CatChat_0.9.1.apk",
+    version: "0.9.2",
+    size: "116 МБ",
+    url: "https://github.com/marinaeska0619-oss/catchat/releases/download/catchat-downloads-v1/CatChat_0.9.2.apk",
   },
   {
     platform: "Windows",
     format: "EXE",
-    version: "0.9.1",
-    size: "109 МБ",
-    url: "https://github.com/marinaeska0619-oss/catchat/releases/download/catchat-downloads-v1/CatChat_0.9.1_Setup.exe",
+    version: "0.9.2",
+    size: "42 МБ",
+    url: "https://github.com/marinaeska0619-oss/catchat/releases/download/catchat-downloads-v1/CatChat_0.9.2_Setup.exe",
   },
 ];
 

@@ -1,4 +1,5 @@
 """CatChat browser transport. Private keys and message plaintext never reach this server."""
+import math
 import base64
 import hashlib
 import json
@@ -48,6 +49,10 @@ with connect() as db:
     ''')
 
 
+def profile_clock(profile):
+    return float(profile.get('profile_rev') or float(profile.get('ts') or 0) * 1000)
+
+
 class Transport:
     def __init__(self):
         self.client = None
@@ -64,10 +69,17 @@ class Transport:
                 # Never silently replace a known identity, even if the broker is poisoned.
                 with connect() as db:
                     old = db.execute('SELECT body FROM profiles WHERE nick=?', (nick,)).fetchone()
-                    if old and json.loads(old['body'])['sign_pub'] != profile['sign_pub']:
+                    previous = json.loads(old['body']) if old else None
+                    if previous and (previous['sign_pub'] != profile['sign_pub'] or previous['enc_pub'] != profile['enc_pub']):
                         log.warning('Rejected identity replacement for %s', nick)
                         return
+                    revision = profile_clock(profile)
+                    if not math.isfinite(revision) or previous and revision < profile_clock(previous):
+                        return
                     db.execute('INSERT OR REPLACE INTO profiles VALUES (?,?)', (nick, json.dumps(profile)))
+                    if previous and previous != profile:
+                        db.execute('INSERT INTO events(topic,body,ts) VALUES (?,?,?)',
+                                   (topic, base64.b64encode(payload).decode(), time.time()))
                 with self.changed:
                     self.changed.notify_all()
                 return
@@ -140,7 +152,7 @@ def valid_profile(profile):
     try:
         return (isinstance(profile, dict) and p.valid_nick(profile['username'])
                 and len(profile.get('name', '')) <= 80 and len(profile.get('bio', '')) <= 300
-                and len(profile.get('avatar_b64', '')) <= 160_000
+                and (profile.get('avatar_b64') is None or isinstance(profile.get('avatar_b64'), str) and len(profile['avatar_b64']) <= 200_000)
                 and len(p.b64d(profile['enc_pub'])) == 32
                 and len(p.b64d(profile['sign_pub'])) == 32 and p.verify_profile(profile))
     except (KeyError, TypeError, ValueError):
@@ -248,7 +260,7 @@ def user(request):
 
 @app.get('/api/config')
 def config():
-    return {'transport': MODE, 'online': transport.online, 'version': '0.7.0-web',
+    return {'transport': MODE, 'online': transport.online, 'version': '1.0.0-web',
             'max_file': 600000, 'terms_version': '1.1'}
 
 
@@ -327,6 +339,8 @@ def update_profile(body: dict, request: Request):
     existing = transport.profile(nick)
     if not valid_profile(body) or body['username'] != nick or body['sign_pub'] != existing['sign_pub'] or body['enc_pub'] != existing['enc_pub']:
         raise HTTPException(400, 'Неверный профиль')
+    if profile_clock(body) < profile_clock(existing):
+        raise HTTPException(409, 'Уже существует более новый профиль')
     transport.publish(f'{TOPIC}/registry/{nick}', json.dumps(body, ensure_ascii=False).encode(), True)
     transport.save(f'{TOPIC}/registry/{nick}', json.dumps(body).encode())
     return {'ok': True}
@@ -394,8 +408,8 @@ def events(request: Request, after: int = 0):
     # stories are deliberately public, matching the original CatChat protocol.
     with connect() as db:
         rows = db.execute('''SELECT id,topic,body FROM events WHERE id>? AND
-            (topic=? OR topic=? OR topic LIKE ? OR topic LIKE ?) ORDER BY id LIMIT 150''',
-            (after, f'{TOPIC}/inbox/{nick}', f'{TOPIC}/typing/{nick}',
+            (topic=? OR topic=? OR topic=? OR topic LIKE ? OR topic LIKE ?) ORDER BY id LIMIT 150''',
+            (after, f'{TOPIC}/inbox/{nick}', f'{TOPIC}/typing/{nick}', f'{TOPIC}/registry/{nick}',
              f'{TOPIC}/stories/%', f'{TOPIC}/status/%')).fetchall()
     return {'events': [dict(r) for r in rows], 'online': transport.online}
 

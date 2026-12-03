@@ -2,7 +2,7 @@
 import * as C from "./crypto.js";
 import { ed25519 } from "@noble/curves/ed25519";
 
-export const APP_VERSION = "0.9.1";
+export const APP_VERSION = "1.0.0";
 // esbuild replaces the test key at build time; never read a key from public-config/localStorage.
 export const ADMIN_PUBLIC_KEY =
   typeof __CATCHAT_TEST_ADMIN_KEY__ !== "undefined"

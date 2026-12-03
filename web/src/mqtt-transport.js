@@ -1,3 +1,4 @@
+import { canApplyProfile } from "./profile-sync.js";
 /** Direct CatChat v3 transport for static hosts. No HTTP API or private server.
  * MQTT credentials are deliberately PUBLIC client credentials in this build.
  * Account passwords and unwrapped private keys are never passed to this module.
@@ -304,8 +305,17 @@ export class MqttTransport {
             "Ключ @" + nick + " изменился. Подмена заблокирована.",
             409,
           );
+        if (old && !canApplyProfile(old, profile)) {
+          lookup?.resolve(old);
+          return;
+        }
         this.profiles.set(nick, profile);
         lookup?.resolve(profile);
+        if (this.nick && (nick === this.nick || this.watched.has(nick))) {
+          const event = { id: ++this.sequence, topic, body: C.b64(payload) };
+          this.retained.set(topic, event);
+          this.queue.push(event);
+        }
       } catch (error) {
         lookup?.reject(
           error.status

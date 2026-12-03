@@ -91,8 +91,8 @@ try {
     const section = page.getByRole("region", { name: "Скачать CatChat" });
     await expect(section).toBeVisible();
     for (const [platform, filename] of [
-      ["Android", "CatChat_0.9.1.apk"],
-      ["Windows", "CatChat_0.9.1_Setup.exe"],
+      ["Android", "CatChat_0.9.2.apk"],
+      ["Windows", "CatChat_0.9.2_Setup.exe"],
     ]) {
       const link = section.getByRole("link", {
         name: `Скачать для ${platform}`,
@@ -115,7 +115,7 @@ try {
     await expect(page.locator("#mqtt-settings")).toHaveCount(0);
     await expect(page.locator("body")).not.toContainText(/MQTT/i);
   }
-  await expect(pa).toHaveTitle("CatChat 0.9.1 — мессенджер");
+  await expect(pa).toHaveTitle("CatChat 1.0.0 — мессенджер");
   await expect(pa.locator("h1")).not.toContainText("издалека");
   await checkDownloads(pa);
   fs.mkdirSync(path.join(root, "web/.data"), { recursive: true });
