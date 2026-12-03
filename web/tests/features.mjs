@@ -6,7 +6,14 @@ import path from "node:path";
 import mqtt from "mqtt";
 import { zipSync } from "fflate";
 import * as C from "../src/crypto.js";
+import { REACTIONS, emojiOnly } from "../src/emoji.js";
 import * as H from "../src/history-transfer.js";
+expect(REACTIONS).toHaveLength(32);
+expect(new Set(REACTIONS).size).toBe(32);
+for (const text of ["❤️", "👍🏽", "👨‍👩‍👧‍👦", "🇳🇱", "1️⃣", "😂 🥰 👍"])
+  expect(emojiOnly(text).length).toBeGreaterThan(0);
+for (const text of ["", "hello 😂", "123", "<img src=x>", "😀😀😀😀", "\u200D"])
+  expect(emojiOnly(text)).toEqual([]);
 const root = path.resolve(import.meta.dirname, "../..");
 const python = process.env.PYTHON || path.join(root, "web/.venv/bin/python");
 const backupPassword = "Separate Transfer Password 912!",
@@ -245,6 +252,28 @@ try {
   });
   await page.locator(`[data-peer=${friend}]`).click();
   await expect(page.locator(".message-row")).toHaveCount(60);
+  // Inspect in the click's own task: waiting for an animation would mask the bug.
+  async function assertInstantOpen(peer) {
+    const position = await page.evaluate((peer) => {
+      document.querySelector(`[data-peer="${peer}"]`).click();
+      const area = document.querySelector("#message-area");
+      return {
+        gap: area.scrollHeight - area.clientHeight - area.scrollTop,
+        behavior: getComputedStyle(area).scrollBehavior,
+        pageY: scrollY,
+      };
+    }, peer);
+    expect(position.gap).toBeLessThanOrEqual(2);
+    expect(position.behavior).toBe("auto");
+    expect(position.pageY).toBe(0);
+  }
+  await assertInstantOpen(second);
+  await assertInstantOpen(friend);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await assertInstantOpen(second);
+  await assertInstantOpen(friend);
+  await page.setViewportSize({ width: 1280, height: 1000 });
+
   await page.locator("#draft").fill("Черновик только первого чата");
   await page.locator(".message-options").last().click();
   await page.locator("#reply-action").click();
@@ -385,6 +414,100 @@ try {
   await page.locator("#transfer-submit").click();
   await expect(page.locator("#modal")).not.toBeVisible();
 
+  // Extended reactions in BOTH directions, including removal and persistence.
+  await page.locator(`[data-peer=${friend}]`).click();
+  const targetID = env.id;
+  const target = page.locator(`[data-mid="${targetID}"]`);
+  const incomingReaction = await C.encrypt(
+    peer1.ident,
+    friend,
+    owner,
+    ownProfile.enc_pub,
+    "react",
+    C.frame({ ref: targetID, emoji: "🥳" }),
+  );
+  await broker.publishAsync(
+    "catchat/v3/inbox/" + owner,
+    JSON.stringify(incomingReaction),
+    { qos: 1 },
+  );
+  await expect(target.locator(".reactions")).toContainText("🥳");
+  await broker.subscribeAsync("catchat/v3/inbox/" + friend);
+  const outgoingReactions = [];
+  const listenReaction = (topic, payload) => {
+    if (topic !== "catchat/v3/inbox/" + friend) return;
+    const packet = JSON.parse(payload.toString());
+    if (packet.type === "react") outgoingReactions.push(packet);
+  };
+  broker.on("message", listenReaction);
+  for (const [index, emoji] of ["🫶", ""].entries()) {
+    await target.locator("[data-options]").click();
+    await expect(page.locator("[data-react]")).toHaveCount(32);
+    const button = page.locator('[data-react="🫶"]');
+    await expect(button).toHaveAttribute("aria-pressed", String(index === 1));
+    const overflow = await page
+      .locator(".reaction-picker")
+      .evaluate((el) => el.scrollWidth > el.clientWidth);
+    expect(overflow).toBe(false);
+    await button.click();
+    await expect(page.locator("#modal")).not.toBeVisible();
+    await expect.poll(() => outgoingReactions.length).toBeGreaterThan(index);
+    const plain = await C.decrypt(
+      peer1.ident,
+      outgoingReactions[index],
+      ownProfile.sign_pub,
+    );
+    expect(plain.meta.emoji).toBe(emoji);
+  }
+  broker.off("message", listenReaction);
+  await expect(target.locator(".reactions")).toHaveText("🥳");
+  // Unicode-only messages animate locally, with an explicit off switch and OS fallback.
+  const emojiEnvelope = await C.encrypt(
+    peer1.ident,
+    friend,
+    owner,
+    ownProfile.enc_pub,
+    "text",
+    C.frame({ text: "😂 ❤️ 👍🏽" }),
+  );
+  await broker.publishAsync(
+    "catchat/v3/inbox/" + owner,
+    JSON.stringify(emojiEnvelope),
+    { qos: 1 },
+  );
+  const animated = page.locator(
+    `[data-mid="${emojiEnvelope.id}"] .animated-emoji`,
+  );
+  await expect(animated).toHaveCount(3);
+  expect(
+    await animated.first().evaluate((el) => getComputedStyle(el).animationName),
+  ).toBe("emoji-wiggle");
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  expect(
+    await animated.first().evaluate((el) => getComputedStyle(el).animationName),
+  ).toBe("none");
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await page.locator("#nav-settings").click();
+  await page.locator("#emoji-animation-setting").uncheck();
+  await page.locator("[data-close]").click();
+  expect(
+    await animated.first().evaluate((el) => getComputedStyle(el).animationName),
+  ).toBe("none");
+  await page.reload();
+  await login();
+  await page.locator(`[data-peer=${friend}]`).click();
+  await expect(target.locator(".reactions")).toHaveText("🥳");
+  expect(
+    await animated.first().evaluate((el) => getComputedStyle(el).animationName),
+  ).toBe("none");
+  await page.locator("#nav-settings").click();
+  await expect(page.locator("#emoji-animation-setting")).not.toBeChecked();
+  await page.locator("#emoji-animation-setting").check();
+  await page.locator("[data-close]").click();
+  await page.screenshot({
+    path: path.join(root, "web/.data/emoji-reactions.png"),
+  });
+
   // Real service worker/manifest/cache behavior, not merely an install-looking button.
   await expect
     .poll(
@@ -455,7 +578,7 @@ try {
   });
   expect(errors).toEqual([]);
   console.log(
-    "PASS: encrypted per-chat/reply drafts and reload; unread divider/count/jump without false read; file preview/cancel/queued retry; real PWA/offline shell/install hook/update preservation; Python APK/EXE .ccbak bidirectional import/export, merge, tamper/password/owner/key/path/size checks.",
+    "PASS: 32 bidirectional reactions/toggle/reload, Unicode emoji/animation/preference/reduced motion, instant desktop/mobile chat opening; encrypted per-chat/reply drafts and reload; unread divider/count/jump without false read; file preview/cancel/queued retry; real PWA/offline shell/install hook/update preservation; Python APK/EXE .ccbak bidirectional import/export, merge, tamper/password/owner/key/path/size checks.",
   );
 } catch (error) {
   console.error(

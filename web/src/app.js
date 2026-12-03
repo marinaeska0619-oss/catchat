@@ -1,4 +1,5 @@
 import * as C from "./crypto.js";
+import { REACTIONS, emojiOnly, emojiMotion } from "./emoji.js";
 import { downloadsHTML } from "./downloads.js";
 import * as A from "./admin-protocol.js";
 import { mountAdmin } from "./admin-ui.js";
@@ -654,7 +655,7 @@ function renderConversation() {
     updateJumpButton();
   });
   $("#jump-unread").onclick = jumpToUnread;
-  renderMessages();
+  renderMessages(!S.unreadAnchor);
 }
 function statusText(peer) {
   if (directMqtt && A.isBanned(directMqtt.adminConfig, peer))
@@ -718,7 +719,10 @@ function renderMessages(scroll = true) {
         if (m.id === S.unreadAnchor)
           label +=
             '<div class="unread-divider" id="unread-divider">Новые сообщения</div>';
-        let body = esc(m.text).replace(/\n/g, "<br>");
+        const emojis = m.type === "text" && !m.data ? emojiOnly(m.text) : [];
+        let body = emojis.length
+          ? `<span class="emoji-message ${S.vault.settings.animateEmoji === false ? "emoji-still" : ""}" role="img" aria-label="${esc(m.text)}">${emojis.map((emoji) => `<span class="animated-emoji emoji-${emojiMotion(emoji)}" aria-hidden="true">${esc(emoji)}</span>`).join("")}</span>`
+          : esc(m.text).replace(/\n/g, "<br>");
         if (m.missingFile)
           body += '<p class="muted">Вложение отсутствовало в копии</p>';
         if (m.data) {
@@ -734,7 +738,16 @@ function renderMessages(scroll = true) {
         }
         return (
           label +
-          `<div class="message-row ${mine ? "mine" : ""}" data-mid="${m.id}">${!mine && S.peer.startsWith("#") ? avatar(m.from, "tiny") : ""}<div class="bubble">${!mine && S.peer.startsWith("#") ? `<b class="sender-name">${esc(name(m.from))}</b>` : ""}${m.reply ? `<div class="reply-preview"><strong>${esc(name(m.reply.sender))}</strong><span>${esc(m.reply.preview)}</span></div>` : ""}${body}<div class="message-meta">${m.imported && m.status === "pending" ? "Импортировано · не отправлено · " : ""}${m.edited ? "изменено · " : ""}${time(m.ts)} ${mine ? `<span class="${m.status === "read" ? "read" : ""}">${m.failed ? "!" : m.status === "pending" ? "◷" : m.status === "sent" ? "✓" : "✓✓"}</span>` : ""}</div>${m.failed ? `<button class="retry-message" data-retry="${m.id}">Повторить отправку</button>` : ""}${Object.keys(m.reactions || {}).length ? `<div class="reactions">${esc(Object.values(m.reactions).join(" "))}</div>` : ""}</div><button class="message-options" data-options="${m.id}" title="Действия с сообщением" aria-label="Действия с сообщением">${icon("more")}</button></div>`
+          `<div class="message-row ${mine ? "mine" : ""}" data-mid="${m.id}">${!mine && S.peer.startsWith("#") ? avatar(m.from, "tiny") : ""}<div class="bubble">${!mine && S.peer.startsWith("#") ? `<b class="sender-name">${esc(name(m.from))}</b>` : ""}${m.reply ? `<div class="reply-preview"><strong>${esc(name(m.reply.sender))}</strong><span>${esc(m.reply.preview)}</span></div>` : ""}${body}<div class="message-meta">${m.imported && m.status === "pending" ? "Импортировано · не отправлено · " : ""}${m.edited ? "изменено · " : ""}${time(m.ts)} ${mine ? `<span class="${m.status === "read" ? "read" : ""}">${m.failed ? "!" : m.status === "pending" ? "◷" : m.status === "sent" ? "✓" : "✓✓"}</span>` : ""}</div>${m.failed ? `<button class="retry-message" data-retry="${m.id}">Повторить отправку</button>` : ""}${
+            Object.keys(m.reactions || {}).length
+              ? `<div class="reactions">${Object.values(m.reactions)
+                  .map(
+                    (emoji) =>
+                      `<span class="reaction-emoji">${esc(emoji)}</span>`,
+                  )
+                  .join(" ")}</div>`
+              : ""
+          }</div><button class="message-options" data-options="${m.id}" title="Действия с сообщением" aria-label="Действия с сообщением">${icon("more")}</button></div>`
         );
       })
       .join("") ||
@@ -791,7 +804,14 @@ function jumpToUnread() {
   if (index < 0) return;
   S.historyLimit = Math.max(S.historyLimit, all.length - index + 10);
   renderMessages(false);
-  $("#unread-divider")?.scrollIntoView({ block: "center" });
+  // Scroll only the conversation, never the document or surrounding panels.
+  const area = $("#message-area"),
+    divider = $("#unread-divider");
+  if (area && divider)
+    area.scrollTop +=
+      divider.getBoundingClientRect().top -
+      area.getBoundingClientRect().top -
+      area.clientHeight / 2;
   updateJumpButton();
 }
 function reconcileMessages(root, html) {
@@ -1267,10 +1287,7 @@ async function incoming(event) {
         S.vault.messages = S.vault.messages.filter((x) => x !== m);
       if (env.type === "react") {
         m.reactions ||= {};
-        if (
-          ["👍", "❤️", "😂", "😮", "😢", "🔥", "🙏", "👎"].includes(meta.emoji)
-        )
-          m.reactions[env.from] = meta.emoji;
+        if (REACTIONS.includes(meta.emoji)) m.reactions[env.from] = meta.emoji;
         else delete m.reactions[env.from];
       }
     }
@@ -1408,7 +1425,7 @@ function messageMenu(mid) {
   const mine = m.from === S.profile.username;
   modal(
     "Сообщение",
-    `<div class="reaction-picker">${["👍", "❤️", "😂", "😮", "😢", "🔥", "🙏", "👎"].map((e) => `<button data-react="${e}">${e}</button>`).join("")}</div><div class="menu-list"><button id="reply-action">Ответить ↩</button>${m.type === "text" ? '<button id="copy-action">Скопировать текст</button>' : ""}${mine && m.type === "text" ? '<button id="edit-action">Изменить</button>' : ""}${m.failed ? '<button id="retry-action">Повторить отправку</button>' : ""}${mine ? '<button class="danger" id="delete-action">Удалить для всех</button>' : ""}</div>`,
+    `<div class="reaction-picker">${REACTIONS.map((e) => `<button data-react="${e}" aria-label="Реакция ${e}" aria-pressed="${m.reactions?.[S.profile.username] === e}">${e}</button>`).join("")}</div><div class="menu-list"><button id="reply-action">Ответить ↩</button>${m.type === "text" ? '<button id="copy-action">Скопировать текст</button>' : ""}${mine && m.type === "text" ? '<button id="edit-action">Изменить</button>' : ""}${m.failed ? '<button id="retry-action">Повторить отправку</button>' : ""}${mine ? '<button class="danger" id="delete-action">Удалить для всех</button>' : ""}</div>`,
     (d) => {
       d.classList.add("message-sheet");
       $$("[data-react]", d).forEach(
@@ -1490,7 +1507,7 @@ function messageMenu(mid) {
 function emojiPicker() {
   modal(
     "Добавьте немного эмоций",
-    `<div class="emoji-grid">${"😀 😃 😄 😁 😆 😅 😂 🙂 🙃 😉 😊 😇 🥰 😍 🤩 😘 😋 😛 🤗 🤔 🤫 😎 🥳 😏 😒 😔 😢 😭 😤 😡 😱 😴 🤯 🫶 👍 👎 👏 🙌 🤝 🙏 💪 ❤️ 🧡 💛 💚 💙 💜 🖤 🤍 🔥 ✨ 🌟 ☀️ 🌙 🌈 🍀 🌸 🌻 🐱 🐈 🐾 ☕ 🍕 🎂 🎉 🎁 💌"
+    `<div class="emoji-grid">${"😀 😃 😄 😁 😆 😅 😂 🤣 🥹 🙂 🙃 😉 😊 😇 🥰 😍 🤩 😘 😋 😛 🤗 🤔 🤫 😎 🥳 😏 😒 😔 😢 😭 😤 😡 😱 😴 🤯 🤦 🫶 👍 👎 👏 🙌 🤝 🙏 💪 ❤️ 🧡 💛 💚 💙 💜 🖤 🤍 🔥 ✨ 🌟 ☀️ 🌙 🌈 🍀 🌸 🌻 🐱 🐈 🐾 ☕ 🍕 🎂 🎉 🎁 💌 💯 ✅"
       .split(" ")
       .map((e) => `<button>${e}</button>`)
       .join("")}</div>`,
@@ -1742,7 +1759,7 @@ function settings() {
   const p = S.profile;
   modal(
     "Настройки",
-    `<form id="profile-form"><div class="profile-edit">${avatar(p, "large")}<div><strong>@${esc(p.username)}</strong><label class="text-button">Изменить фото<input type="file" id="avatar-file" accept="image/jpeg,image/png,image/webp" hidden></label></div></div><label>Имя<input name="name" value="${esc(p.name)}" maxlength="80" required></label><label>О себе<textarea name="bio" maxlength="300" placeholder="Пару слов о вас…">${esc(p.bio || "")}</textarea></label><button class="primary full">Сохранить профиль</button><p class="form-error" id="profile-error"></p></form><div class="settings-section"><h3>Как вам удобно</h3><label class="setting-row"><span>Отправлять отметки о прочтении</span><input id="read-setting" type="checkbox" ${S.vault.settings.read ? "checked" : ""}></label><label class="setting-row"><span>Показывать «печатает»</span><input id="typing-setting" type="checkbox" ${S.vault.settings.typing ? "checked" : ""}></label><label class="setting-row"><span>Уведомления в браузере</span><input id="notification-setting" type="checkbox" ${S.vault.settings.notifications ? "checked" : ""}></label><button class="setting-row" id="theme-setting"><span>Сменить светлую / тёмную тему</span>${icon("sun")}</button><label class="setting-row"><span>Цвет оформления</span><select id="accent-setting"><option value="default">Зелёный</option><option value="blue">Синий</option><option value="violet">Фиолетовый</option><option value="orange">Оранжевый</option></select></label><label class="setting-row"><span>Логотип в цвет темы</span><input id="logo-tint-setting" type="checkbox"></label><button id="test-notification" class="setting-row">Проверить уведомления</button></div><div class="menu-list"><button id="backup">${icon("download")} Скачать зашифрованную копию</button><label class="import-label">Импортировать копию<input id="restore" type="file" accept=".json" hidden></label><button id="transfer-history">Перенос истории — Android / Windows / Web</button><button id="terms-setting">Конфиденциальность и условия</button><button id="logout" class="danger">${icon("logout")} Выйти из аккаунта</button></div>${downloadsHTML()}<p class="tiny-note"><button type="button" id="web-version">CatChat ${A.APP_VERSION} Web</button><br>Ключи открыты только в памяти вкладки. История зашифрована в этом браузере. При выходе она сохраняется.</p>`,
+    `<form id="profile-form"><div class="profile-edit">${avatar(p, "large")}<div><strong>@${esc(p.username)}</strong><label class="text-button">Изменить фото<input type="file" id="avatar-file" accept="image/jpeg,image/png,image/webp" hidden></label></div></div><label>Имя<input name="name" value="${esc(p.name)}" maxlength="80" required></label><label>О себе<textarea name="bio" maxlength="300" placeholder="Пару слов о вас…">${esc(p.bio || "")}</textarea></label><button class="primary full">Сохранить профиль</button><p class="form-error" id="profile-error"></p></form><div class="settings-section"><h3>Как вам удобно</h3><label class="setting-row"><span>Отправлять отметки о прочтении</span><input id="read-setting" type="checkbox" ${S.vault.settings.read ? "checked" : ""}></label><label class="setting-row"><span>Показывать «печатает»</span><input id="typing-setting" type="checkbox" ${S.vault.settings.typing ? "checked" : ""}></label><label class="setting-row"><span>Уведомления в браузере</span><input id="notification-setting" type="checkbox" ${S.vault.settings.notifications ? "checked" : ""}></label><label class="setting-row"><span>Анимированные смайлики</span><input id="emoji-animation-setting" type="checkbox" ${S.vault.settings.animateEmoji !== false ? "checked" : ""}></label><button class="setting-row" id="theme-setting"><span>Сменить светлую / тёмную тему</span>${icon("sun")}</button><label class="setting-row"><span>Цвет оформления</span><select id="accent-setting"><option value="default">Зелёный</option><option value="blue">Синий</option><option value="violet">Фиолетовый</option><option value="orange">Оранжевый</option></select></label><label class="setting-row"><span>Логотип в цвет темы</span><input id="logo-tint-setting" type="checkbox"></label><button id="test-notification" class="setting-row">Проверить уведомления</button></div><div class="menu-list"><button id="backup">${icon("download")} Скачать зашифрованную копию</button><label class="import-label">Импортировать копию<input id="restore" type="file" accept=".json" hidden></label><button id="transfer-history">Перенос истории — Android / Windows / Web</button><button id="terms-setting">Конфиденциальность и условия</button><button id="logout" class="danger">${icon("logout")} Выйти из аккаунта</button></div>${downloadsHTML()}<p class="tiny-note"><button type="button" id="web-version">CatChat ${A.APP_VERSION} Web</button><br>Ключи открыты только в памяти вкладки. История зашифрована в этом браузере. При выходе она сохраняется.</p>`,
     (d) => {
       let avatarData = p.avatar_b64;
       $("#avatar-file", d).onchange = safe(async (e) => {
@@ -1819,6 +1836,11 @@ function settings() {
           }
         }
         S.vault.settings.notifications = e.target.checked;
+        await save();
+      });
+      $("#emoji-animation-setting", d).onchange = safe(async (event) => {
+        S.vault.settings.animateEmoji = event.target.checked;
+        renderMessages(false);
         await save();
       });
       $("#theme-setting", d).onclick = toggleTheme;

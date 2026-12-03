@@ -1127,7 +1127,7 @@ textarea:focus {
   min-height: 0;
   overflow: auto;
   padding: 20px clamp(18px, 4%, 70px) 14px;
-  scroll-behavior: smooth;
+  scroll-behavior: auto;
 }
 .encryption-banner {
   display: flex;
@@ -1612,8 +1612,8 @@ dialog .primary {
   margin: 17px 0 0;
 }
 .reaction-picker {
-  display: flex;
-  justify-content: space-between;
+  display: grid;
+  grid-template-columns: repeat(8, minmax(0, 1fr));
   padding: 4px 0 15px;
   border-bottom: 1px solid var(--line);
   gap: 3px;
@@ -2429,4 +2429,76 @@ body:has(.site-tools) .messenger {
 .conversation,
 .sidebar {
   min-height: 0;
+}
+
+/* Unicode emoji remain selectable/copyable text. Animate briefly, not forever. */
+.emoji-message {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 9px 3px;
+  font-size: clamp(36px, 5vw, 48px);
+  line-height: 1.25;
+}
+.animated-emoji,
+.reaction-emoji {
+  display: inline-block;
+}
+.reaction-picker button {
+  width: 100%;
+  min-width: 0;
+}
+.reaction-picker button[aria-pressed="true"] {
+  background: var(--hover);
+  outline: 2px solid var(--accent);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .emoji-message:not(.emoji-still) .emoji-bounce {
+    animation: emoji-bounce 900ms ease-in-out 2;
+  }
+  .emoji-message:not(.emoji-still) .emoji-pulse {
+    animation: emoji-pulse 900ms ease-in-out 2;
+  }
+  .emoji-message:not(.emoji-still) .emoji-wiggle {
+    animation: emoji-wiggle 900ms ease-in-out 2;
+  }
+}
+@keyframes emoji-bounce {
+  0%,
+  100% {
+    transform: translateY(0) rotate(0);
+  }
+  35% {
+    transform: translateY(-7px) rotate(-7deg);
+  }
+  65% {
+    transform: translateY(-2px) rotate(5deg);
+  }
+}
+@keyframes emoji-pulse {
+  0%,
+  100% {
+    transform: scale(1);
+  }
+  35% {
+    transform: scale(1.16);
+  }
+  65% {
+    transform: scale(1.04);
+  }
+}
+@keyframes emoji-wiggle {
+  0%,
+  100% {
+    transform: rotate(0);
+  }
+  25% {
+    transform: rotate(-12deg);
+  }
+  50% {
+    transform: rotate(10deg);
+  }
+  75% {
+    transform: rotate(-6deg);
+  }
 }
