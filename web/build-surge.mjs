@@ -135,6 +135,80 @@ async function appendLicenses(name, parent = here) {
 }
 await appendLicenses("mqtt");
 await writeFile(path.join(output, "static/THIRD_PARTY_LICENSES.txt"), licenses);
+const workerTemplate = await readFile(
+  path.join(here, "sw-template.js"),
+  "utf8",
+);
+const buildID = createHash("sha256")
+  .update(html)
+  .update(await readFile(path.join(output, "static/app.js")))
+  .update(await readFile(path.join(output, "static/style.css")))
+  .update(workerTemplate)
+  .update(await readFile(fileURLToPath(import.meta.url)))
+  .update(await readFile(path.join(output, "icon.png")))
+  .update(await readFile(path.join(here, "static/pwa-192.png")))
+  .update(await readFile(path.join(here, "static/pwa-512.png")))
+  .digest("hex")
+  .slice(0, 24);
+const version = { build: buildID, version: "0.9.1-web.2" };
+await writeFile(path.join(output, "version.json"), JSON.stringify(version));
+await writeFile(
+  path.join(output, "build-info.js"),
+  "globalThis.CATCHAT_BUILD=" + JSON.stringify(version) + ";\n",
+);
+await writeFile(
+  path.join(output, "manifest.webmanifest"),
+  JSON.stringify({
+    id: "/",
+    name: "CatChat",
+    short_name: "CatChat",
+    lang: "ru",
+    start_url: "/",
+    scope: "/",
+    display: "standalone",
+    background_color: "#111319",
+    theme_color: "#111319",
+    description: "Сообщения, файлы и групповые чаты",
+    icons: [192, 512].map((size) => ({
+      src: `/pwa-${size}.png`,
+      sizes: `${size}x${size}`,
+      type: "image/png",
+      purpose: "any",
+    })),
+  }),
+);
+for (const size of [192, 512])
+  await copyFile(
+    path.join(here, `static/pwa-${size}.png`),
+    path.join(output, `pwa-${size}.png`),
+  );
+html = html.replace(
+  '<link rel="icon"',
+  '<link rel="manifest" href="/manifest.webmanifest">\n    <link rel="apple-touch-icon" href="/pwa-192.png">\n    <link rel="icon"',
+);
+html = html.replace(
+  '<script src="/public-config.js',
+  `<script src="/build-info.js?v=${buildID}" defer></script>\n    <script src="/public-config.js`,
+);
+const shell = [
+  "/",
+  "/index.html",
+  "/icon.png",
+  "/pwa-192.png",
+  "/pwa-512.png",
+  "/manifest.webmanifest",
+  `/build-info.js?v=${buildID}`,
+  `/public-config.js?v=${configVersion}`,
+  ...[...html.matchAll(/(?:src|href)="(\/static\/[^" ]+)"/g)].map(
+    (match) => match[1],
+  ),
+];
+await writeFile(
+  path.join(output, "sw.js"),
+  workerTemplate
+    .replace("__CACHE_NAME__", JSON.stringify("catchat-shell-" + buildID))
+    .replace("__ASSETS__", JSON.stringify(shell)),
+);
 await writeFile(path.join(output, "index.html"), html);
 await writeFile(path.join(output, "404.html"), html);
 console.log(`Static site built: ${path.relative(here, output)}/`);

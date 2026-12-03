@@ -35,7 +35,7 @@ function sort(v) {
     );
   return v;
 }
-async function aes(key, mode, nonce, data, aad) {
+export async function aes(key, mode, nonce, data, aad) {
   const k = await crypto.subtle.importKey("raw", key, "AES-GCM", false, [mode]);
   return new Uint8Array(
     await crypto.subtle[mode](

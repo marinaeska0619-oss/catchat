@@ -2303,3 +2303,130 @@ dialog .primary {
   border-radius: 8px;
   max-width: 45%;
 }
+
+/* Drafts, unread navigation, attachment preview, and install/update controls. */
+.unread-divider {
+  text-align: center;
+  color: var(--accent);
+  font-size: 12px;
+  margin: 20px 0;
+  padding: 8px;
+  border-block: 1px solid var(--line);
+}
+.jump-controls {
+  position: absolute;
+  right: 24px;
+  bottom: 116px;
+  z-index: 3;
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  pointer-events: none;
+}
+.jump-controls button {
+  pointer-events: auto;
+  padding: 11px 16px;
+  border-radius: 24px;
+  background: var(--panel2);
+  color: var(--text);
+  border: 1px solid var(--line);
+  box-shadow: 0 4px 20px #0003;
+}
+.jump-controls [hidden],
+.site-tools [hidden],
+#transfer-form [hidden],
+#attachment-preview [hidden] {
+  display: none;
+}
+.retry-message {
+  display: block;
+  margin-top: 8px;
+  padding: 7px 0;
+  text-decoration: underline;
+  font-size: 12px;
+}
+.attachment-preview {
+  display: block;
+  width: 100%;
+  max-height: 320px;
+  object-fit: contain;
+  margin-block: 16px;
+  border-radius: 12px;
+}
+#attachment-progress {
+  width: 100%;
+  accent-color: var(--accent);
+}
+#attachment-preview p {
+  overflow-wrap: anywhere;
+}
+#transfer-form select {
+  width: 100%;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--panel2);
+  color: var(--text);
+}
+.site-tools {
+  min-height: 42px;
+  display: flex;
+  gap: 18px;
+  justify-content: center;
+  align-items: center;
+  background: var(--panel);
+  border-top: 1px solid var(--line);
+}
+.site-tools > button {
+  font-size: 11px;
+  padding: 10px;
+  color: var(--muted);
+}
+body:has(.site-tools) .messenger {
+  height: calc(100dvh - 42px);
+}
+#site-update {
+  position: fixed;
+  bottom: 50px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 80;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 14px;
+  border-radius: 14px;
+  box-shadow: var(--shadow);
+  border: 1px solid var(--line);
+  background: var(--panel);
+  max-width: calc(100vw - 24px);
+  width: max-content;
+}
+#site-update span {
+  font-size: 12px;
+}
+#apply-update {
+  background: var(--accent);
+  color: var(--accent-text);
+  padding: 10px;
+  border-radius: 8px;
+}
+@media (max-width: 760px) {
+  .jump-controls {
+    right: 12px;
+    bottom: 100px;
+  }
+}
+
+[hidden] {
+  display: none !important;
+}
+/* Grid items must be allowed to shrink, otherwise a long history expands the pane. */
+.messenger {
+  grid-template-rows: minmax(0, 1fr);
+}
+.conversation,
+.sidebar {
+  min-height: 0;
+}

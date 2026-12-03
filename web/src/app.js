@@ -3,6 +3,8 @@ import { downloadsHTML } from "./downloads.js";
 import * as A from "./admin-protocol.js";
 import { mountAdmin } from "./admin-ui.js";
 import logoFallback from "./logo-fallback.js";
+import * as H from "./history-transfer.js";
+import { initSiteFeatures } from "./site-features.js";
 
 const $ = (s, root = document) => root.querySelector(s);
 const $$ = (s, root = document) => [...root.querySelectorAll(s)];
@@ -79,6 +81,8 @@ const S = {
   adminMode: false,
   blocked: null,
   historyLimit: 60,
+  unreadAnchor: null,
+  markingRead: false,
   notifications: new Map(),
   generation: 0,
 };
@@ -103,6 +107,22 @@ async function disk(mode, key, value) {
     t.oncomplete = () => resolve(r.result);
     t.onerror = () => reject(t.error);
   });
+}
+let draftTimer;
+function stashDraft() {
+  if (!S.vault || !S.peer || !$("#draft")) return;
+  S.vault.drafts ||= {};
+  const text = $("#draft").value.slice(0, 10000);
+  if (text || S.reply)
+    S.vault.drafts[S.peer] = {
+      text,
+      reply: S.reply ? structuredClone(S.reply) : null,
+    };
+  else delete S.vault.drafts[S.peer];
+  clearTimeout(draftTimer);
+  draftTimer = setTimeout(() => {
+    if (S.vault) save();
+  }, 250);
 }
 let saving = Promise.resolve();
 function save() {
@@ -158,13 +178,14 @@ function modal(title, html, setup) {
   const d = $("#modal");
   if (d.open) d.close();
   d.classList.remove("message-sheet");
+  delete d.dataset.sending;
   d.innerHTML = `<div class="modal-head"><h2>${esc(title)}</h2>${button("Закрыть", "close", "icon-btn", "data-close")}</div>${html}`;
   $("[data-close]", d).onclick = () => d.close();
   d.showModal();
   setup?.(d);
 }
 $("#modal").addEventListener("click", (e) => {
-  if (e.target === $("#modal")) {
+  if (e.target === $("#modal") && e.target.dataset.sending !== "true") {
     const r = e.target.getBoundingClientRect();
     if (
       e.clientX < r.left ||
@@ -239,6 +260,8 @@ function auth(mode = "login") {
   S.ident = null;
   S.vault = null;
   S.peer = null;
+  S.unreadAnchor = null;
+  clearTimeout(draftTimer);
   app.className = "";
   app.innerHTML = `<main class="auth-layout"><section class="auth-story"><a class="wordmark" href="/">${logo()} CatChat<span>●</span></a><div class="story-copy"><div class="eyebrow"><span class="live-dot"></span> СООБЩЕНИЯ. ФАЙЛЫ. ГРУППЫ.</div><h1>На связи.<br>Где бы вы<br>ни были.</h1><p>Общайтесь, делитесь новостями и планами.<br>CatChat — в браузере, на Android и Windows.</p><div class="illustration"><div class="orbit o1"></div><div class="orbit o2"></div><div class="cat-portrait">${logo()}</div><div class="float-note note-one">Файл отправлен <span>↗</span><small>только что · ✓✓</small></div><div class="float-note note-two">На связи <span>●</span></div><div class="spark s1">✳</div><div class="spark s2">✧</div></div></div><footer>${icon("shield")} Личное остаётся личным.<span>© 2026 CatChat</span></footer></section>
   <section class="auth-panel"><div class="auth-top"><span>CATСHAT · WEB</span><button id="auth-theme" class="icon-btn" aria-label="Сменить тему">${icon("sun")}</button></div><div class="auth-card"><div class="small-logo">${logo()}</div><div class="eyebrow">CATСHAT · ВЕБ-ВЕРСИЯ</div><h2>${mode === "register" ? "Создать аккаунт" : "Вход в CatChat"}</h2><p class="muted">${mode === "register" ? "Выберите имя пользователя и надёжный пароль." : "Войдите с аккаунтом CatChat."}</p><div class="auth-tabs"><button data-mode="login" class="${mode === "login" ? "active" : ""}">Вход</button><button data-mode="register" class="${mode === "register" ? "active" : ""}">Регистрация</button></div>
@@ -317,6 +340,7 @@ function auth(mode = "login") {
             outbox: [],
             settings: { read: true, typing: true, notifications: false },
           };
+      S.vault.drafts ||= {};
       if (directMqtt) {
         S.vault.cursor = 0; // MQTT event IDs are local to this page connection.
         const peers = [
@@ -375,7 +399,11 @@ if (localStorage.getItem("catchat-theme") === "light")
 async function getProfile(nick, refresh = false) {
   if (directMqtt && A.isBanned(directMqtt.adminConfig, nick))
     throw Error("Этот пользователь заблокирован администратором");
-  if (!refresh && Object.hasOwn(S.vault.contacts, nick))
+  if (
+    !refresh &&
+    Object.hasOwn(S.vault.contacts, nick) &&
+    !S.vault.contacts[nick]._backup
+  )
     return S.vault.contacts[nick];
   const profile = await api("profile/" + nick);
   if (!(await C.verifyProfile(profile)))
@@ -399,12 +427,14 @@ function shell() {
   $("#my-profile").onclick = settings;
   $("#nav-stories").onclick = stories;
   $("#nav-chats").onclick = () => {
+    stashDraft();
     S.peer = null;
     app.classList.remove("chat-open");
     renderConversation();
   };
   $(".rail-logo").onclick = (e) => {
     e.preventDefault();
+    stashDraft();
     S.peer = null;
     renderConversation();
   };
@@ -526,14 +556,20 @@ function newChat() {
 }
 async function openChat(peer) {
   if (S.blocked) return;
+  stashDraft();
   if (S.peer !== peer) S.historyLimit = 60;
+  S.unreadAnchor =
+    messages(peer).find((m) => m.from !== S.profile.username && !m.read)?.id ||
+    null;
   S.peer = peer;
   closeNotifications(peer);
   S.reply = null;
   app.classList.add("chat-open");
   renderConversation();
   renderList();
-  await markRead(peer);
+  if (S.unreadAnchor) jumpToUnread();
+  if (atBottom()) await markRead(peer);
+  updateJumpButton();
   if (!peer.startsWith("#"))
     safe(async () => {
       await getProfile(peer, true);
@@ -550,15 +586,21 @@ function renderConversation() {
   }
   const peer = S.peer;
   if (!$("#composer", box))
-    box.innerHTML = `<header class="conversation-head">${button("Назад", "arrow", "icon-btn back", 'id="back"')}<button class="contact-head" id="contact-head">${avatar(peer)}<span><strong>${esc(name(peer))}</strong><small id="peer-status">${statusText(peer)}</small></span></button><div class="head-actions">${button("Поиск в переписке", "search", "icon-btn", 'id="message-search"')}${button("О чате", "more", "icon-btn", 'id="chat-menu"')}</div></header><div class="chat-search-panel" hidden><input id="message-filter" placeholder="Найти сообщение…" aria-label="Найти сообщение">${button("Закрыть поиск", "close", "icon-btn", 'id="close-filter"')}</div><div class="message-area" id="message-area"><div class="encryption-banner">${icon("lock")} Этот разговор виден только его участникам.</div><div id="messages"></div></div><div id="reply-bar"></div><form class="composer" id="composer">${button("Прикрепить файл", "attach", "icon-btn", 'type="button" id="attach"')}<textarea id="draft" rows="1" maxlength="10000" placeholder="Сообщение…" aria-label="Сообщение"></textarea>${button("Эмодзи", "smile", "icon-btn", 'type="button" id="emoji"')}${button("Голосовое сообщение", "mic", "icon-btn", 'type="button" id="record"')}${button("Отправить", "send", "send-btn", 'type="submit" id="send"')}</form><div class="composer-hint">Enter — отправить <span>Shift + Enter — новая строка</span>${icon("lock")}</div><input type="file" id="attachment" hidden>`;
+    box.innerHTML = `<header class="conversation-head">${button("Назад", "arrow", "icon-btn back", 'id="back"')}<button class="contact-head" id="contact-head">${avatar(peer)}<span><strong>${esc(name(peer))}</strong><small id="peer-status">${statusText(peer)}</small></span></button><div class="head-actions">${button("Поиск в переписке", "search", "icon-btn", 'id="message-search"')}${button("О чате", "more", "icon-btn", 'id="chat-menu"')}</div></header><div class="chat-search-panel" hidden><input id="message-filter" placeholder="Найти сообщение…" aria-label="Найти сообщение">${button("Закрыть поиск", "close", "icon-btn", 'id="close-filter"')}</div><div class="message-area" id="message-area"><div class="encryption-banner">${icon("lock")} Этот разговор виден только его участникам.</div><div id="messages"></div></div><div class="jump-controls"><button id="jump-unread" hidden>К новым сообщениям</button><button id="jump-latest" hidden>↓ Вниз <span id="jump-count"></span></button></div><div id="reply-bar"></div><form class="composer" id="composer">${button("Прикрепить файл", "attach", "icon-btn", 'type="button" id="attach"')}<textarea id="draft" rows="1" maxlength="10000" placeholder="Сообщение…" aria-label="Сообщение"></textarea>${button("Эмодзи", "smile", "icon-btn", 'type="button" id="emoji"')}${button("Голосовое сообщение", "mic", "icon-btn", 'type="button" id="record"')}${button("Отправить", "send", "send-btn", 'type="submit" id="send"')}</form><div class="composer-hint">Enter — отправить <span>Shift + Enter — новая строка</span>${icon("lock")}</div><input type="file" id="attachment" hidden>`;
   $("#contact-head").innerHTML =
     `${avatar(peer)}<span><strong>${esc(name(peer))}</strong><small id="peer-status">${statusText(peer)}</small></span>`;
-  $("#draft").value = "";
+  const draft = Object.hasOwn(S.vault.drafts || {}, peer)
+    ? S.vault.drafts[peer]
+    : null;
+  $("#draft").value =
+    typeof draft?.text === "string" ? draft.text.slice(0, 10000) : "";
+  S.reply = draft?.reply && validNick(draft.reply.sender) ? draft.reply : null;
   $("#draft").style.height = "auto";
   $("#message-filter").value = "";
   $(".chat-search-panel").hidden = true;
   renderReply();
   $("#back").onclick = () => {
+    stashDraft();
     S.peer = null;
     app.classList.remove("chat-open");
     renderConversation();
@@ -597,8 +639,21 @@ function renderConversation() {
   $("#draft").oninput = (e) => {
     e.target.style.height = "auto";
     e.target.style.height = Math.min(e.target.scrollHeight, 140) + "px";
+    stashDraft();
     sendTyping();
   };
+  $("#message-area").onscroll = () => {
+    updateJumpButton();
+    if (atBottom() && !document.hidden && S.peer && !S.markingRead)
+      safe(() => markRead(S.peer))();
+  };
+  $("#jump-latest").onclick = safe(async () => {
+    S.historyLimit = Math.max(S.historyLimit, 60);
+    renderMessages(true);
+    await markRead(S.peer);
+    updateJumpButton();
+  });
+  $("#jump-unread").onclick = jumpToUnread;
   renderMessages();
 }
 function statusText(peer) {
@@ -660,7 +715,12 @@ function renderMessages(scroll = true) {
           lastDay = day;
           label = `<div class="day-label"><span>${esc(day)}</span></div>`;
         }
+        if (m.id === S.unreadAnchor)
+          label +=
+            '<div class="unread-divider" id="unread-divider">Новые сообщения</div>';
         let body = esc(m.text).replace(/\n/g, "<br>");
+        if (m.missingFile)
+          body += '<p class="muted">Вложение отсутствовало в копии</p>';
         if (m.data) {
           const url = mediaURL(m);
           body =
@@ -674,7 +734,7 @@ function renderMessages(scroll = true) {
         }
         return (
           label +
-          `<div class="message-row ${mine ? "mine" : ""}" data-mid="${m.id}">${!mine && S.peer.startsWith("#") ? avatar(m.from, "tiny") : ""}<div class="bubble">${!mine && S.peer.startsWith("#") ? `<b class="sender-name">${esc(name(m.from))}</b>` : ""}${m.reply ? `<div class="reply-preview"><strong>${esc(name(m.reply.sender))}</strong><span>${esc(m.reply.preview)}</span></div>` : ""}${body}<div class="message-meta">${m.edited ? "изменено · " : ""}${time(m.ts)} ${mine ? `<span class="${m.status === "read" ? "read" : ""}">${m.failed ? "!" : m.status === "pending" ? "◷" : m.status === "sent" ? "✓" : "✓✓"}</span>` : ""}</div>${Object.keys(m.reactions || {}).length ? `<div class="reactions">${esc(Object.values(m.reactions).join(" "))}</div>` : ""}</div><button class="message-options" data-options="${m.id}" title="Действия с сообщением" aria-label="Действия с сообщением">${icon("more")}</button></div>`
+          `<div class="message-row ${mine ? "mine" : ""}" data-mid="${m.id}">${!mine && S.peer.startsWith("#") ? avatar(m.from, "tiny") : ""}<div class="bubble">${!mine && S.peer.startsWith("#") ? `<b class="sender-name">${esc(name(m.from))}</b>` : ""}${m.reply ? `<div class="reply-preview"><strong>${esc(name(m.reply.sender))}</strong><span>${esc(m.reply.preview)}</span></div>` : ""}${body}<div class="message-meta">${m.imported && m.status === "pending" ? "Импортировано · не отправлено · " : ""}${m.edited ? "изменено · " : ""}${time(m.ts)} ${mine ? `<span class="${m.status === "read" ? "read" : ""}">${m.failed ? "!" : m.status === "pending" ? "◷" : m.status === "sent" ? "✓" : "✓✓"}</span>` : ""}</div>${m.failed ? `<button class="retry-message" data-retry="${m.id}">Повторить отправку</button>` : ""}${Object.keys(m.reactions || {}).length ? `<div class="reactions">${esc(Object.values(m.reactions).join(" "))}</div>` : ""}</div><button class="message-options" data-options="${m.id}" title="Действия с сообщением" aria-label="Действия с сообщением">${icon("more")}</button></div>`
         );
       })
       .join("") ||
@@ -697,10 +757,42 @@ function renderMessages(scroll = true) {
   $$("[data-options]", root).forEach(
     (b) => (b.onclick = () => messageMenu(b.dataset.options)),
   );
+  $$("[data-retry]", root).forEach(
+    (button) =>
+      (button.onclick = safe(async () => {
+        for (const item of S.vault.outbox)
+          if (item.env.id === button.dataset.retry) item.lastSent = 0;
+        await flushOutbox();
+      })),
+  );
   if (scroll) {
     const a = $("#message-area");
     a.scrollTop = a.scrollHeight;
   }
+  updateJumpButton();
+}
+function atBottom() {
+  const area = $("#message-area");
+  return !area || area.scrollHeight - area.scrollTop - area.clientHeight < 80;
+}
+function updateJumpButton() {
+  if (!$("#jump-latest") || !S.peer) return;
+  const unread = messages(S.peer).filter(
+    (m) => m.from !== S.profile.username && !m.read,
+  );
+  $("#jump-latest").hidden = atBottom();
+  $("#jump-count").textContent = unread.length ? String(unread.length) : "";
+  $("#jump-unread").hidden = !unread.length || atBottom();
+}
+function jumpToUnread() {
+  if (!S.peer) return;
+  const all = messages(S.peer);
+  const index = all.findIndex((m) => m.id === S.unreadAnchor);
+  if (index < 0) return;
+  S.historyLimit = Math.max(S.historyLimit, all.length - index + 10);
+  renderMessages(false);
+  $("#unread-divider")?.scrollIntoView({ block: "center" });
+  updateJumpButton();
 }
 function reconcileMessages(root, html) {
   const template = document.createElement("template");
@@ -757,36 +849,117 @@ function sendTyping() {
 }
 async function sendText() {
   const input = $("#draft"),
-    value = input.value.trim();
+    value = input.value.trim(),
+    peer = S.peer;
   if (!value || S.busy) return;
   const reply = S.reply;
   input.value = "";
   input.style.height = "auto";
   S.reply = null;
+  stashDraft();
   renderReply();
   try {
-    await sendMessage("text", { text: value, ...(reply ? { reply } : {}) });
-  } catch (e) {
-    input.value = value;
-    throw e;
+    await sendMessage(
+      "text",
+      { text: value, ...(reply ? { reply } : {}) },
+      new Uint8Array(),
+      peer,
+    );
+  } catch (error) {
+    S.vault.drafts ||= {};
+    if (!S.vault.drafts[peer]?.text)
+      S.vault.drafts[peer] = { text: value, reply };
+    if (S.peer === peer && !input.value) {
+      input.value = value;
+      S.reply = reply;
+      renderReply();
+    }
+    await save();
+    throw error;
   }
 }
 async function sendFile(file) {
+  if (!S.peer) throw Error("Сначала выберите чат");
   if (file.size > 600000)
     throw Error("Максимальный размер вложения — 600 КБ (лимит CatChat).");
+  const peer = S.peer,
+    generation = S.generation;
   const ext = file.name.split(".").at(-1).toLowerCase();
-  const type =
-    ext === "gif"
+  const image =
+    /^image\/(png|jpeg|webp|gif|bmp|avif)$/.test(file.type) &&
+    !["svg", "html"].includes(ext);
+  const type = image
+    ? ext === "gif"
       ? "gif"
-      : file.type.startsWith("image/") && !["svg", "html"].includes(ext)
-        ? "image"
-        : file.type.startsWith("video/")
-          ? "video"
-          : "file";
-  await sendMessage(
-    type,
-    { filename: file.name },
-    new Uint8Array(await file.arrayBuffer()),
+      : "image"
+    : /^video\/(mp4|webm|ogg)$/.test(file.type)
+      ? "video"
+      : "file";
+  const url = ["image", "gif", "video"].includes(type)
+    ? URL.createObjectURL(file)
+    : null;
+  modal(
+    "Отправить файл",
+    `<form id="attachment-preview"><p><strong>${esc(file.name)}</strong></p><p>${Math.ceil(file.size / 1024)} КБ · Получатель: ${esc(name(peer))}</p>${image ? `<img class="attachment-preview" src="${url}" alt="Предпросмотр вложения">` : type === "video" ? `<video class="attachment-preview" src="${url}" controls preload="metadata"></video>` : '<p class="muted">Файл будет отправлен как вложение.</p>'}<progress id="attachment-progress" max="100" value="0" hidden></progress><p id="attachment-stage" role="status"></p><p class="form-error" id="attachment-error"></p><button class="primary full" id="confirm-attachment">Отправить файл</button><button type="button" class="setting-row" id="cancel-attachment">Отмена</button></form>`,
+    (d) => {
+      const dispose = () => {
+        if (url) URL.revokeObjectURL(url);
+      };
+      d.addEventListener("close", dispose, { once: true });
+      const preventCancel = (event) => {
+        if (d.dataset.sending === "true") event.preventDefault();
+      };
+      d.addEventListener("cancel", preventCancel);
+      d.addEventListener(
+        "close",
+        () => {
+          delete d.dataset.sending;
+          d.removeEventListener("cancel", preventCancel);
+        },
+        { once: true },
+      );
+      $("#cancel-attachment", d).onclick = () => d.close();
+      $("#attachment-preview", d).onsubmit = async (event) => {
+        event.preventDefault();
+        const b = $("#confirm-attachment", d);
+        b.disabled = true;
+        d.dataset.sending = "true";
+        $("#cancel-attachment", d).disabled = true;
+        $("[data-close]", d).disabled = true;
+        const progress = $("#attachment-progress", d);
+        progress.hidden = false;
+        progress.value = 10;
+        $("#attachment-error", d).textContent = "";
+        try {
+          if (generation !== S.generation || !S.vault)
+            throw Error("Сессия изменилась. Выберите файл заново.");
+          $("#attachment-stage", d).textContent = "Чтение и шифрование…";
+          const bytes = new Uint8Array(await file.arrayBuffer());
+          progress.value = 35;
+          $("#attachment-stage", d).textContent =
+            "Сохранение в очередь и отправка…";
+          const message = await sendMessage(
+            type,
+            { filename: file.name },
+            bytes,
+            peer,
+          );
+          progress.value = 100;
+          d.close();
+          toast(
+            message.failed
+              ? "Файл сохранён в очереди. Повторите отправку после подключения."
+              : "Файл добавлен в отправленные сообщения",
+          );
+        } catch (error) {
+          $("#attachment-error", d).textContent = error.message;
+          delete d.dataset.sending;
+          $("#cancel-attachment", d).disabled = false;
+          $("[data-close]", d).disabled = false;
+          b.disabled = false;
+        }
+      };
+    },
   );
 }
 async function sendMessage(type, meta, data = new Uint8Array(), peer = S.peer) {
@@ -842,6 +1015,7 @@ async function sendMessage(type, meta, data = new Uint8Array(), peer = S.peer) {
     renderMessages();
     renderList();
     await flushOutbox();
+    return m;
   } finally {
     S.busy = false;
   }
@@ -909,14 +1083,21 @@ async function ack(peer, ref, status) {
   );
 }
 async function markRead(peer) {
-  for (const m of messages(peer)) {
-    if (m.from !== S.profile.username && !m.read) {
-      m.read = true;
-      if (S.vault.settings.read) await ack(m.from, m.id, "read");
-    }
+  if (!S.vault || S.markingRead || document.hidden || S.blocked || S.adminMode)
+    return;
+  S.markingRead = true;
+  try {
+    for (const m of messages(peer))
+      if (m.from !== S.profile.username && !m.read) {
+        m.read = true;
+        if (S.vault.settings.read) await ack(m.from, m.id, "read");
+      }
+    await save();
+    renderList();
+    updateJumpButton();
+  } finally {
+    S.markingRead = false;
   }
-  await save();
-  renderList();
 }
 async function incoming(event) {
   if (S.blocked || S.adminMode) return;
@@ -1121,10 +1302,11 @@ async function incoming(event) {
     data: data.length ? C.b64(data) : null,
     ts: env.ts,
     status: "delivered",
-    read: S.peer === peer && !document.hidden,
+    read: S.peer === peer && !document.hidden && atBottom(),
     reactions: {},
     reply,
   };
+  if (!m.read && S.peer === peer && !S.unreadAnchor) S.unreadAnchor = m.id;
   S.vault.messages.push(m);
   if (!S.vault.peers.includes(peer)) S.vault.peers.push(peer);
   await ack(
@@ -1162,6 +1344,7 @@ async function poll(generation) {
     try {
       const result = await api("events?after=" + S.vault.cursor);
       if (generation !== S.generation) return;
+      const wasAtBottom = atBottom();
       for (const event of result.events) {
         try {
           await incoming(event);
@@ -1185,13 +1368,8 @@ async function poll(generation) {
       if ($("#peer-status")) $("#peer-status").textContent = statusText(S.peer);
       renderList();
       renderStories();
-      const nearBottom =
-        !$("#message-area") ||
-        $("#message-area").scrollHeight -
-          $("#message-area").scrollTop -
-          $("#message-area").clientHeight <
-          150;
-      if (result.events.length) renderMessages(nearBottom);
+      if (result.events.length) renderMessages(wasAtBottom);
+      updateJumpButton();
       if (!S.blocked && cycles++ % 15 === 0) {
         await status(true);
         await flushOutbox();
@@ -1220,6 +1398,7 @@ function renderReply() {
     : "";
   $("#cancel-reply")?.addEventListener("click", () => {
     S.reply = null;
+    stashDraft();
     renderReply();
   });
 }
@@ -1254,6 +1433,7 @@ function messageMenu(mid) {
           preview: preview(m).slice(0, 120),
         };
         d.close();
+        stashDraft();
         renderReply();
         $("#draft").focus();
       };
@@ -1320,6 +1500,7 @@ function emojiPicker() {
           (b.onclick = () => {
             const input = $("#draft");
             input.value += b.textContent;
+            stashDraft();
             d.close();
             input.focus();
           }),
@@ -1454,11 +1635,114 @@ function download(filename, data, type) {
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
+function historyTransfer() {
+  stashDraft();
+  modal(
+    "Перенос истории",
+    `<p class="muted">Защищённый файл .ccbak совместим с Android, Windows и веб-версией. Это ручной перенос, не постоянная облачная синхронизация. На обоих устройствах войдите в один аккаунт.</p><form id="transfer-form"><label>Действие<select id="transfer-mode" name="mode"><option value="export">Скачать копию для другого устройства</option><option value="import">Объединить историю из копии</option></select></label><label id="transfer-file-label" hidden>Файл копии<input id="transfer-file" type="file" accept=".ccbak"></label><label>Пароль файла копии<input name="password" type="password" autocomplete="new-password" minlength="12" maxlength="256" required></label><label id="transfer-repeat-label">Повторите пароль<input name="repeat" type="password" autocomplete="new-password" maxlength="256" required></label><p class="tiny-note">Придумайте отдельный длинный пароль и передайте его другим способом. Без пароля файл не восстановить. Сам файл не содержит приватных ключей аккаунта. Передавайте только своим устройствам.</p><p id="transfer-status" role="status"></p><p id="transfer-error" class="form-error"></p><button class="primary full" id="transfer-submit">Создать защищённую копию</button></form>`,
+    (d) => {
+      $("#transfer-mode", d).onchange = (event) => {
+        const importing = event.target.value === "import";
+        $("#transfer-file-label", d).hidden = !importing;
+        $("#transfer-repeat-label", d).hidden = importing;
+        $("[name=repeat]", d).required = !importing;
+        $("#transfer-file", d).required = importing;
+        $("[name=password]", d).minLength = importing ? 1 : 12;
+        $("[name=password]", d).autocomplete = importing
+          ? "current-password"
+          : "new-password";
+        $("#transfer-submit", d).textContent = importing
+          ? "Проверить и объединить"
+          : "Создать защищённую копию";
+      };
+      $("#transfer-form", d).onsubmit = async (event) => {
+        event.preventDefault();
+        const form = new FormData(event.target),
+          password = form.get("password"),
+          exporting = form.get("mode") === "export";
+        const owner = S.profile.username,
+          generation = S.generation;
+        const b = $("#transfer-submit", d);
+        b.disabled = true;
+        $("#transfer-error", d).textContent = "";
+        $("#transfer-status", d).textContent = exporting
+          ? "Шифрование копии…"
+          : "Проверка и расшифровка…";
+        try {
+          if (S.blocked || S.adminMode)
+            throw Error("Перенос сейчас недоступен");
+          if (exporting) {
+            if (password !== form.get("repeat"))
+              throw Error("Пароли не совпадают");
+            await save();
+            const snapshot = H.exportHistory(S.vault, owner, A.APP_VERSION);
+            const bytes = await H.encodeBackup(
+              snapshot.data,
+              snapshot.files,
+              password,
+            );
+            if (S.generation !== generation || S.blocked)
+              throw Error("Сессия изменилась");
+            download(
+              `CatChat-${owner}-${new Date().toISOString().slice(0, 10)}.ccbak`,
+              bytes,
+              "application/octet-stream",
+            );
+            $("#transfer-status", d).textContent =
+              "Копия создана. На другом устройстве выберите импорт копии и введите этот пароль.";
+          } else {
+            const file = $("#transfer-file", d).files[0];
+            if (!file || file.size > 50_000_000)
+              throw Error("Выберите файл .ccbak размером до 50 МБ");
+            const imported = await H.decodeBackup(
+              new Uint8Array(await file.arrayBuffer()),
+              password,
+              owner,
+            );
+            if (S.generation !== generation || S.blocked)
+              throw Error("Сессия изменилась");
+            const result = H.mergeHistory(S.vault, imported, owner);
+            if (
+              !confirm(
+                `Добавить сообщений: ${result.added}. Уже есть: ${result.duplicates}. Отсутствует вложений: ${result.missingFiles}. Текущие сообщения не перезаписываются. Продолжить?`,
+              )
+            ) {
+              $("#transfer-status", d).textContent =
+                "Импорт отменён. История не изменена.";
+              return;
+            }
+            S.vault = result.vault;
+            await save();
+            // Restoring a local file does not require the broker to be online.
+            directMqtt
+              ?.watchPeers(Object.keys(S.vault.contacts))
+              .catch(() => {});
+            S.peer = null;
+            S.unreadAnchor = null;
+            shell();
+            applyAdminState();
+            d.close();
+            toast(
+              `Перенесено сообщений: ${result.added}. Дубли пропущены: ${result.duplicates}.`,
+            );
+          }
+          $("[name=password]", d).value = "";
+          $("[name=repeat]", d).value = "";
+        } catch (error) {
+          $("#transfer-error", d).textContent = error.message;
+          $("#transfer-status", d).textContent = "";
+        } finally {
+          b.disabled = false;
+        }
+      };
+    },
+  );
+}
 function settings() {
   const p = S.profile;
   modal(
     "Настройки",
-    `<form id="profile-form"><div class="profile-edit">${avatar(p, "large")}<div><strong>@${esc(p.username)}</strong><label class="text-button">Изменить фото<input type="file" id="avatar-file" accept="image/jpeg,image/png,image/webp" hidden></label></div></div><label>Имя<input name="name" value="${esc(p.name)}" maxlength="80" required></label><label>О себе<textarea name="bio" maxlength="300" placeholder="Пару слов о вас…">${esc(p.bio || "")}</textarea></label><button class="primary full">Сохранить профиль</button><p class="form-error" id="profile-error"></p></form><div class="settings-section"><h3>Как вам удобно</h3><label class="setting-row"><span>Отправлять отметки о прочтении</span><input id="read-setting" type="checkbox" ${S.vault.settings.read ? "checked" : ""}></label><label class="setting-row"><span>Показывать «печатает»</span><input id="typing-setting" type="checkbox" ${S.vault.settings.typing ? "checked" : ""}></label><label class="setting-row"><span>Уведомления в браузере</span><input id="notification-setting" type="checkbox" ${S.vault.settings.notifications ? "checked" : ""}></label><button class="setting-row" id="theme-setting"><span>Сменить светлую / тёмную тему</span>${icon("sun")}</button><label class="setting-row"><span>Цвет оформления</span><select id="accent-setting"><option value="default">Зелёный</option><option value="blue">Синий</option><option value="violet">Фиолетовый</option><option value="orange">Оранжевый</option></select></label><label class="setting-row"><span>Логотип в цвет темы</span><input id="logo-tint-setting" type="checkbox"></label><button id="test-notification" class="setting-row">Проверить уведомления</button></div><div class="menu-list"><button id="backup">${icon("download")} Скачать зашифрованную копию</button><label class="import-label">Импортировать копию<input id="restore" type="file" accept=".json" hidden></label><button id="terms-setting">Конфиденциальность и условия</button><button id="logout" class="danger">${icon("logout")} Выйти из аккаунта</button></div>${downloadsHTML()}<p class="tiny-note"><button type="button" id="web-version">CatChat ${A.APP_VERSION} Web</button><br>Ключи открыты только в памяти вкладки. История зашифрована в этом браузере. При выходе она сохраняется.</p>`,
+    `<form id="profile-form"><div class="profile-edit">${avatar(p, "large")}<div><strong>@${esc(p.username)}</strong><label class="text-button">Изменить фото<input type="file" id="avatar-file" accept="image/jpeg,image/png,image/webp" hidden></label></div></div><label>Имя<input name="name" value="${esc(p.name)}" maxlength="80" required></label><label>О себе<textarea name="bio" maxlength="300" placeholder="Пару слов о вас…">${esc(p.bio || "")}</textarea></label><button class="primary full">Сохранить профиль</button><p class="form-error" id="profile-error"></p></form><div class="settings-section"><h3>Как вам удобно</h3><label class="setting-row"><span>Отправлять отметки о прочтении</span><input id="read-setting" type="checkbox" ${S.vault.settings.read ? "checked" : ""}></label><label class="setting-row"><span>Показывать «печатает»</span><input id="typing-setting" type="checkbox" ${S.vault.settings.typing ? "checked" : ""}></label><label class="setting-row"><span>Уведомления в браузере</span><input id="notification-setting" type="checkbox" ${S.vault.settings.notifications ? "checked" : ""}></label><button class="setting-row" id="theme-setting"><span>Сменить светлую / тёмную тему</span>${icon("sun")}</button><label class="setting-row"><span>Цвет оформления</span><select id="accent-setting"><option value="default">Зелёный</option><option value="blue">Синий</option><option value="violet">Фиолетовый</option><option value="orange">Оранжевый</option></select></label><label class="setting-row"><span>Логотип в цвет темы</span><input id="logo-tint-setting" type="checkbox"></label><button id="test-notification" class="setting-row">Проверить уведомления</button></div><div class="menu-list"><button id="backup">${icon("download")} Скачать зашифрованную копию</button><label class="import-label">Импортировать копию<input id="restore" type="file" accept=".json" hidden></label><button id="transfer-history">Перенос истории — Android / Windows / Web</button><button id="terms-setting">Конфиденциальность и условия</button><button id="logout" class="danger">${icon("logout")} Выйти из аккаунта</button></div>${downloadsHTML()}<p class="tiny-note"><button type="button" id="web-version">CatChat ${A.APP_VERSION} Web</button><br>Ключи открыты только в памяти вкладки. История зашифрована в этом браузере. При выходе она сохраняется.</p>`,
     (d) => {
       let avatarData = p.avatar_b64;
       $("#avatar-file", d).onchange = safe(async (e) => {
@@ -1576,6 +1860,7 @@ function settings() {
         lastTap = Date.now();
         if (++taps >= 7) askAdminPassword();
       };
+      $("#transfer-history", d).onclick = historyTransfer;
       $("#terms-setting", d).onclick = terms;
       $("#backup", d).onclick = safe(async () => {
         const backup = {
@@ -1638,6 +1923,9 @@ function settings() {
   );
 }
 async function closeSession() {
+  stashDraft();
+  clearTimeout(draftTimer);
+  if (S.vault) await save();
   S.generation++;
   closeNotifications();
   await saving.catch(() => {});
@@ -1934,6 +2222,8 @@ function askAdminPassword() {
 async function openAdmin(password) {
   if (!directMqtt) throw Error("Админ-панель доступна в основной веб-версии");
   const ident = await A.adminIdentity(password);
+  stashDraft();
+  await save();
   S.generation++;
   await status(false);
   S.adminMode = true;
@@ -1977,7 +2267,23 @@ window.addEventListener("keydown", (e) => {
   }
 });
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden && S.peer && S.vault) safe(() => markRead(S.peer))();
+  if (document.hidden) {
+    stashDraft();
+    if (S.vault) save();
+  } else if (S.peer && S.vault && atBottom()) safe(() => markRead(S.peer))();
+});
+initSiteFeatures({
+  beforeReload: async () => {
+    stashDraft();
+    clearTimeout(draftTimer);
+    if (S.vault) await save();
+    await saving;
+  },
+  notify: toast,
+});
+window.addEventListener("pagehide", () => {
+  stashDraft();
+  if (S.vault) save();
 });
 (async () => {
   try {

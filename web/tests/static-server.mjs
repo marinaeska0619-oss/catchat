@@ -35,6 +35,8 @@ const server = http.createServer(async (req, res) => {
           ".css": "text/css",
           ".png": "image/png",
           ".txt": "text/plain",
+          ".json": "application/json",
+          ".webmanifest": "application/manifest+json",
         }[ext] || "application/octet-stream",
       "Cache-Control": "no-store",
     });

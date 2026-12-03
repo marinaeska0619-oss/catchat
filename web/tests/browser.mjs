@@ -187,6 +187,9 @@ try {
     mimeType: "text/plain",
     buffer: Buffer.from("private attachment"),
   });
+  await expect(pa.locator("#attachment-preview")).toContainText("hello.txt");
+  await expect(pb.locator(".file-card")).toHaveCount(0);
+  await pa.locator("#confirm-attachment").click();
   await expect(pb.locator(".file-card")).toContainText("hello.txt", {
     timeout: 15000,
   });
