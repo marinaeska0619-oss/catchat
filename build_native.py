@@ -35,6 +35,17 @@ def project_for_build(text, version):
     # The web checkout contains node_modules, test databases and public site config.
     # None of that belongs inside APK/EXE. Keep this working on native-only main too.
     text = re.sub(r'(?m)^exclude\s*=\s*\[', 'exclude = ["web", "tests", "native-dist", ', text, count=1)
+    # record 5.x allows newer platform-interface 1.x releases with breaking
+    # signatures; the old Flet recorder then fails even on Android/Windows
+    # because Dart still compiles record_linux. Pin the coherent 5.2.1 suite.
+    table = "[tool.flet.flutter.pubspec.dependency_overrides]"
+    if table in text:
+        raise ValueError("Existing Flutter dependency overrides: merge recorder pins explicitly")
+    text += "\n" + table + "\n" + "\n".join([
+        'record = "5.2.1"', 'record_platform_interface = "1.2.0"',
+        'record_android = "1.3.1"', 'record_darwin = "1.2.0"',
+        'record_linux = "0.7.2"', 'record_web = "1.1.5"', 'record_windows = "1.0.5"',
+    ]) + "\n"
     return text
 
 
@@ -50,7 +61,7 @@ def run_logged(command):
     if code:
         if os.getenv("GITHUB_ACTIONS") == "true":
             message = "\n".join(tail)[-12000:]
-            print("::error title=Native build failed::" + message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
+            print("\n::error title=Native build failed::" + message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
         raise subprocess.CalledProcessError(code, command)
 
 
