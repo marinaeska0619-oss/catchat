@@ -11,9 +11,12 @@ import shutil
 import ssl
 import sqlite3
 import struct
+import subprocess
+import sys
 import threading
 import time
 import traceback
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
@@ -44,7 +47,7 @@ try:
     import flet_video as ftv
 except Exception:
     ftv = None
-APP_VERSION = "0.4.0"
+APP_VERSION = "0.5.0"
 
 #EMQX Cloud
 MQTT_HOST = os.getenv("CATCHAT_MQTT_HOST", "eebdf7ae.ala.asia-southeast1.emqxsl.com")
@@ -74,7 +77,21 @@ MSG_TYPES = ("text", "image", "file", "gif", "video")
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".bmp")
 VIDEO_EXTS = (".mp4", ".mov", ".m4v", ".webm", ".mkv", ".3gp", ".avi")
 
-GIPHY_API_KEY = os.getenv("CATCHAT_GIPHY_KEY", "ВАШ_КЛЮЧ_ИЗ_СКРИНШОТА")
+# Ключ GIPHY можно задать тремя способами (по приоритету):
+#   1) в приложении: Настройки → GIF (GIPHY) — хранится на устройстве;
+#   2) переменной окружения CATCHAT_GIPHY_KEY;
+#   3) прямо здесь, вместо пустой строки.
+# Бесплатный ключ: https://developers.giphy.com/dashboard/ → Create an App → API.
+# (Раньше тут стояла заглушка «ВАШ_КЛЮЧ_…» — она не пустая, поэтому поиск включался,
+#  но GIPHY отвечал 401/403 и GIF не работали.)
+GIPHY_API_KEY = os.getenv("CATCHAT_GIPHY_KEY", "").strip()
+_GIPHY_KEY_RE = re.compile(r"[A-Za-z0-9]{16,64}")
+
+
+def clean_giphy_key(key):
+    """Ключ GIPHY — 32 латинских символа/цифры. Заглушки и мусор считаем «ключа нет»."""
+    key = (key or "").strip()
+    return key if _GIPHY_KEY_RE.fullmatch(key) else ""
 
 COMPANY_NAME = "Tele-phone"
 TERMS_VERSION = "1.1"
@@ -122,9 +139,8 @@ CatChat — мессенджер для обмена сообщениями, ф�
 10. Изменения
 Компания может изменять Соглашение. О новой версии вы узнаете в приложении и должны будете принять её, чтобы продолжить пользоваться Сервисом.
 """
-    if GIPHY_API_KEY:
-        t += ("\nПоиск GIF выполняется через сервис GIPHY: он получает ваш поисковый запрос и IP-адрес "
-              "и действует по собственным правилам.\n")
+    t += ("\nПоиск GIF (если вы указали ключ GIPHY) выполняется через сервис GIPHY: он получает ваш поисковый "
+          "запрос и IP-адрес и действует по собственным правилам.\n")
     if GOVERNING_LAW:
         t += f"\n11. Применимое право\n{GOVERNING_LAW}\n"
     if CONTACT_EMAIL:
@@ -145,6 +161,9 @@ DB_PATH = os.path.join(STORAGE_DIR, "catchat_v3.db")
 CACHE_REL = "cache"
 CACHE_DIR = os.path.join(STORAGE_DIR, CACHE_REL)
 os.makedirs(CACHE_DIR, exist_ok=True)
+
+WALL_REL = "wallpapers"  # свои фоны — отдельно от cache/, чтобы не пропадали при выходе из аккаунта
+os.makedirs(os.path.join(STORAGE_DIR, WALL_REL), exist_ok=True)
 
 _downloads = os.path.join(HOME_DIR, "Downloads")
 DOWNLOADS_DIR = _downloads if os.path.isdir(_downloads) else os.path.join(STORAGE_DIR, "downloads")
@@ -212,12 +231,66 @@ def fmt_time(ts):
         return ""
 
 
+_WEEKDAYS = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
+_MONTHS = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября",
+           "ноября", "декабря"]
+
+
+def day_key(ts):
+    try:
+        return datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
+    except Exception:
+        return ""
+
+
+def fmt_day(ts):
+    """«Сегодня», «Вчера», «5 марта» или «5 марта 2025» — для разделителей в чате."""
+    try:
+        d = datetime.fromtimestamp(ts).date()
+    except Exception:
+        return ""
+    today = datetime.now().date()
+    delta = (today - d).days
+    if delta == 0:
+        return "Сегодня"
+    if delta == 1:
+        return "Вчера"
+    text = f"{d.day} {_MONTHS[d.month - 1]}"
+    return text if d.year == today.year else f"{text} {d.year}"
+
+
+def fmt_list_time(ts):
+    """Время в списке чатов: сегодня — ЧЧ:ММ, на этой неделе — день недели, иначе дата."""
+    try:
+        dt = datetime.fromtimestamp(ts)
+    except Exception:
+        return ""
+    delta = (datetime.now().date() - dt.date()).days
+    if delta <= 0:
+        return dt.strftime("%H:%M")
+    if delta < 7:
+        return _WEEKDAYS[dt.weekday()]
+    return dt.strftime("%d.%m.%y")
+
+
+def fmt_size(n):
+    try:
+        n = int(n)
+    except Exception:
+        return ""
+    if n < 1024:
+        return f"{n} Б"
+    if n < 1024 * 1024:
+        return f"{n / 1024:.0f} КБ"
+    return f"{n / 1024 / 1024:.1f} МБ"
+
+
 def msg_preview(m):
     t = m.get("type")
     if t == "image":
         return "📷 Фотография"
     if t == "gif":
-        return "GIF"
+        return "🎞 GIF"
     if t == "video":
         return "🎬 Видео"
     if t == "file":
@@ -744,20 +817,49 @@ def _http_get(url, limit=None, timeout=10):
         return r.read(limit + 1) if limit else r.read()
 
 
-def giphy_search(query, limit=18):
-    """Блокирующий вызов (только из фонового потока). [{preview, url}] — url уже подобран под лимит размера."""
-    params = {"api_key": GIPHY_API_KEY, "limit": limit, "rating": "pg-13", "lang": "ru"}
+class GiphyError(Exception):
+    """Понятное пользователю описание, почему не загрузились GIF."""
+
+
+def giphy_search(query, api_key, limit=30):
+    """Блокирующий вызов (только из фонового потока). [{preview, still, url}] — url подобран под лимит размера.
+    Бросает GiphyError с понятным текстом (неверный ключ, лимит, нет сети)."""
+    api_key = clean_giphy_key(api_key)
+    if not api_key:
+        raise GiphyError("Ключ GIPHY не задан. Добавь его в Настройки → GIF (GIPHY).")
+    params = {"api_key": api_key, "limit": limit, "rating": "pg-13"}
     if query:
         params["q"] = query
+        params["lang"] = "ru" if re.search(r"[а-яё]", query.lower()) else "en"
     url = ("https://api.giphy.com/v1/gifs/" + ("search" if query else "trending") + "?" +
            urllib.parse.urlencode(params))
-    data = json.loads(_http_get(url).decode("utf-8"))
+    try:
+        raw = _http_get(url, timeout=12)
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            raise GiphyError("GIPHY отклонил ключ (ошибка %d). Проверь, что скопирован API-ключ целиком." % e.code)
+        if e.code == 429:
+            raise GiphyError("Лимит запросов GIPHY исчерпан — подожди немного (у бесплатного ключа ~100 в час).")
+        raise GiphyError(f"GIPHY ответил ошибкой {e.code}. Попробуй позже.")
+    except (urllib.error.URLError, TimeoutError, OSError):
+        raise GiphyError("Нет доступа к api.giphy.com. Проверь интернет (в некоторых странах GIPHY "
+                         "открывается только через VPN).")
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except Exception:
+        raise GiphyError("GIPHY вернул непонятный ответ.")
     out = []
-    for item in data.get("data", []):
+    for item in data.get("data", []) or []:
         im = item.get("images") or {}
-        prev = (im.get("fixed_width_small_still") or im.get("fixed_width_still") or {}).get("url")
+
+        def rurl(key):
+            return (im.get(key) or {}).get("url")
+
+        still = rurl("fixed_width_small_still") or rurl("fixed_width_still") or rurl("fixed_height_still")
+        preview = rurl("fixed_width_small") or rurl("preview_gif") or rurl("fixed_width_downsampled") or still
         send = None
-        for key in ("fixed_width", "fixed_height", "fixed_width_small", "fixed_height_small"):
+        for key in ("fixed_width", "downsized", "fixed_height", "fixed_width_downsampled",
+                    "fixed_height_downsampled", "fixed_width_small", "fixed_height_small", "preview_gif"):
             r = im.get(key) or {}
             try:
                 size = int(r.get("size") or 0)
@@ -766,15 +868,20 @@ def giphy_search(query, limit=18):
             if r.get("url") and 0 < size <= MAX_FILE_BYTES:
                 send = r["url"]
                 break
-        if prev and send:
-            out.append({"preview": prev, "url": send})
+        if preview and send:
+            out.append({"preview": preview, "still": still or preview, "url": send})
     return out
+
+
+def _is_giphy_host(url):
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    # раньше хватало endswith("giphy.com") — его проходил бы и «evilgiphy.com»
+    return host == "giphy.com" or host.endswith(".giphy.com")
 
 
 def giphy_download(url):
     try:
-        host = urllib.parse.urlparse(url).hostname or ""
-        if not host.endswith("giphy.com"):
+        if not _is_giphy_host(url):
             return None
         data = _http_get(url, limit=MAX_FILE_BYTES)
     except Exception:
@@ -783,47 +890,145 @@ def giphy_download(url):
     return data if data.startswith(b"GIF8") and len(data) <= MAX_FILE_BYTES else None
 
 
+def open_external(path):
+    """Открыть файл программой по умолчанию (только ПК). True при успехе."""
+    try:
+        if sys.platform.startswith("win"):
+            os.startfile(path)  # type: ignore[attr-defined]
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", path])
+        else:
+            subprocess.Popen(["xdg-open", path])
+        return True
+    except Exception:
+        traceback.print_exc()
+        return False
+
+
+# =====================================================================
+#  ОФОРМЛЕНИЕ: темы, акцентные цвета, фоны
+# =====================================================================
+THEMES = {
+    "night": {"name": "Ночь", "mode": "dark", "bg": "#0E1621", "panel": "#17212B", "card": "#152130",
+              "hover": "#1C2B3C", "input": "#0F1A26", "text": "#FFFFFF", "muted": "#8E9BA8", "faint": "#5C6B7A",
+              "bubble_in": "#182533", "divider": "#1F2C3A"},
+    "amoled": {"name": "AMOLED", "mode": "dark", "bg": "#000000", "panel": "#0B0B0E", "card": "#101014",
+               "hover": "#1A1A20", "input": "#141418", "text": "#FFFFFF", "muted": "#9A9AA5", "faint": "#5F5F6A",
+               "bubble_in": "#1A1A1F", "divider": "#1C1C22"},
+    "dusk": {"name": "Сумерки", "mode": "dark", "bg": "#15131F", "panel": "#1E1B2C", "card": "#1F1C2E",
+             "hover": "#29253B", "input": "#17151F", "text": "#FFFFFF", "muted": "#A39DB8", "faint": "#6B6582",
+             "bubble_in": "#262238", "divider": "#2A2640"},
+    "light": {"name": "Светлая", "mode": "light", "bg": "#EEF2F6", "panel": "#FFFFFF", "card": "#FFFFFF",
+              "hover": "#F2F5F9", "input": "#F0F3F7", "text": "#0F1720", "muted": "#667384", "faint": "#9AA5B1",
+              "bubble_in": "#FFFFFF", "divider": "#E1E7EE"},
+}
+# акцент: (основной, исходящее сообщение в тёмной теме, исходящее в светлой)
+ACCENTS = {
+    "blue": ("#3E8EDE", "#2B5278", "#D3E7FF"),
+    "violet": ("#8E6CEF", "#4A3A84", "#E5DCFF"),
+    "green": ("#2FB67C", "#1E5A43", "#D5F4E1"),
+    "pink": ("#E05A9C", "#76304F", "#FFDCEB"),
+    "orange": ("#F08A24", "#7A4716", "#FFE5CB"),
+    "teal": ("#1FB5C4", "#155D66", "#D0F3F6"),
+}
+WALLPAPERS = {
+    "ocean": ("Океан", ["#0F2027", "#203A43", "#2C5364"]),
+    "night": ("Ночное небо", ["#141E30", "#243B55"]),
+    "aurora": ("Сияние", ["#0B3D3A", "#1F6E5C", "#3A2C6B"]),
+    "sunset": ("Закат", ["#3A1C71", "#D76D77", "#FFAF7B"]),
+    "berry": ("Ягоды", ["#42275A", "#734B6D"]),
+    "forest": ("Лес", ["#134E5E", "#71B280"]),
+    "peach": ("Персик", ["#FFDDE1", "#EE9CA7"]),
+    "sky": ("Небо", ["#E0EAFC", "#CFDEF3"]),
+}
+AVATAR_GRADIENTS = [("#FF8A65", "#E64A19"), ("#BA68C8", "#7B1FA2"), ("#4FC3F7", "#0288D1"),
+                    ("#81C784", "#388E3C"), ("#FFD54F", "#F57F17"), ("#F06292", "#C2185B"),
+                    ("#4DB6AC", "#00796B"), ("#7986CB", "#303F9F")]
+DEFAULT_APPEARANCE = {"theme": "night", "accent": "blue", "wallpaper": "none", "wall_path": None,
+                      "wall_dim": 0.25, "wall_blur": 0, "wall_in_list": False, "font_size": 15}
+
+
 # =====================================================================
 #  ПРИЛОЖЕНИЕ
 # =====================================================================
 def main(page: ft.Page):
     page.title = "CatChat"
-    page.theme_mode = ft.ThemeMode.DARK
-    page.bgcolor = "#0E1621"
     page.padding = 0
-    try:
-        page.window.width = 420
-        page.window.height = 750
-    except Exception:
-        pass
+    is_mobile = page.platform in (ft.PagePlatform.ANDROID, ft.PagePlatform.IOS, ft.PagePlatform.ANDROID_TV)
+    is_desktop = (not page.web) and not is_mobile
+    TOP_PAD = 34 if is_mobile else 10  # место под статус-бар телефона
+    if is_desktop:
+        try:
+            page.window.width = 480
+            page.window.height = 820
+            page.window.min_width = 360
+            page.window.min_height = 560
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------ оформление
+    appearance = dict(DEFAULT_APPEARANCE)
+    appearance.update(store.kv_get("appearance") or {})
+    T: dict[str, Any] = {}
+
+    def apply_theme():
+        th = THEMES.get(appearance.get("theme")) or THEMES["night"]
+        acc = ACCENTS.get(appearance.get("accent")) or ACCENTS["blue"]
+        dark = th["mode"] == "dark"
+        T.clear()
+        T.update(th)
+        T["dark"] = dark
+        T["accent"] = acc[0]
+        T["bubble_out"] = acc[1] if dark else acc[2]
+        T["bubble_out_text"] = "#FFFFFF" if dark else "#0F1720"
+        T["link"] = "#64B5F6" if dark else acc[0]
+        T["online"] = "#3DDC84"
+        T["danger"] = "#EF5350"
+        page.theme_mode = ft.ThemeMode.DARK if dark else ft.ThemeMode.LIGHT
+        page.theme = ft.Theme(color_scheme_seed=acc[0])
+        page.dark_theme = ft.Theme(color_scheme_seed=acc[0])
+        page.bgcolor = th["bg"]
+
+    def save_appearance():
+        store.kv_set("appearance", appearance)
+
+    apply_theme()
     page.update()
     print("[catchat] окно создано, строю интерфейс…")
 
+    # ------------------------------------------------------------ состояние
     state: dict[str, Any] = {
         "user": store.kv_get("user"),
         "identity": store.kv_get("identity"),
-        "screen": "auth",          # auth | chats | chat | settings
+        "screen": "auth",          # auth | terms | chats | chat | profile | settings | appearance
         "active_peer": None,
+        "profile_nick": None,
+        "profile_back": None,
         "client": None,
         "queue": None,
         "net": "offline",          # online | connecting | offline
         "auth_mode": "register",
         "peer_online": {},
         "key_alerts": set(),
+        "chat_filter": "",
     }
     if not (state["user"] and state["identity"]):
         state["user"] = state["identity"] = None
 
+    device_id = store.kv_get("device_id")
+    if not device_id:
+        device_id = uuid.uuid4().hex[:10]
+        store.kv_set("device_id", device_id)
+
     ui: dict[str, Any] = {"net_dot": None, "net_label": None}
     chat_view: dict[str, Any] = {"list": None, "peer": None, "ticks": {}, "status": None,
-                                 "avatar_box": None, "name_lbl": None}
+                                 "avatar_box": None, "name_lbl": None, "last_day": None}
     typing_until = {}
-    typing_sent = {}  # ник -> время последней отправки (раньше был один счётчик на всех собеседников)
+    typing_sent = {}  # ник -> время последней отправки
     mid_lock = threading.Lock()
     mid_map, mid_done = {}, set()
 
     # Экраны перерисовываются и из UI, и из фоновых потоков (входящие, истории, профили).
-    # Без блокировки два render_* могли склеиться и задвоить интерфейс.
     render_lock = threading.RLock()
 
     def locked(fn):
@@ -833,12 +1038,22 @@ def main(page: ft.Page):
         wrapper.__name__ = fn.__name__
         return wrapper
 
+    list_timer = {"t": None}
+
     def refresh_chats_list():
-        """Для фоновых потоков: перерисовывает список ТОЛЬКО если пользователь сейчас на нём
-        (раньше проверка и отрисовка шли раздельно — можно было выбросить человека из открытого чата)."""
-        with render_lock:
-            if state["screen"] == "chats":
-                render_chats_list()
+        """Для фоновых потоков: перерисовывает список ТОЛЬКО если пользователь сейчас на нём.
+        Пачка событий (статусы, истории при подключении) склеивается в одну перерисовку."""
+        def run():
+            list_timer["t"] = None
+            with render_lock:
+                if state["screen"] == "chats":
+                    render_chats_list()
+        t = list_timer["t"]
+        if t is not None:
+            t.cancel()
+        list_timer["t"] = threading.Timer(0.35, run)
+        list_timer["t"].daemon = True
+        list_timer["t"].start()
 
     # ------------------------------------------------------------ общие помощники
 
@@ -848,22 +1063,52 @@ def main(page: ft.Page):
         except Exception:
             pass
 
-    def show_notify(text):
+    def offstage_controls():
+        """Список page.overlay. Flet 0.28 сам из него ничего не удаляет — каждый открытый диалог/уведомление
+        оставался там навсегда (вместе с картинками) и приложение со временем тормозило."""
         try:
-            page.open(ft.SnackBar(ft.Text(text, color="white"), bgcolor="#2B5278"))
+            return page.overlay
+        except Exception:
+            return None
+
+    def drop_from_overlay(ctrl, delay=0.8):
+        def go():
+            ov = offstage_controls()
+            if ov is not None and ctrl in ov:
+                try:
+                    ov.remove(ctrl)
+                    safe_update()
+                except Exception:
+                    pass
+        tm = threading.Timer(delay, go)
+        tm.daemon = True
+        tm.start()
+
+    snacks = []
+
+    def show_notify(text, error=False):
+        try:
+            sb = ft.SnackBar(ft.Text(text, color="white"), bgcolor="#C62828" if error else T["bubble_out"]
+                             if T["dark"] else "#2B3A4A", behavior=ft.SnackBarBehavior.FLOATING,
+                             shape=ft.RoundedRectangleBorder(radius=12), duration=3500)
+            snacks.append(sb)
+            while len(snacks) > 3:
+                drop_from_overlay(snacks.pop(0), delay=0)
+            page.open(sb)
         except Exception:
             traceback.print_exc()
 
     dialogs = []  # стек открытых диалогов: во Flet 0.28 закрывать нужно конкретный объект
 
     def forget_dialog(dlg):
-        # диалог можно закрыть тапом мимо — тогда его надо убрать из стека, иначе «Закрыть» в следующем диалоге
-        # закроет «призрака», а настоящий останется на экране
         if dlg in dialogs:
             dialogs.remove(dlg)
+        drop_from_overlay(dlg)
 
     def open_dialog(dlg):
         dlg.on_dismiss = lambda e, d=dlg: forget_dialog(d)
+        dlg.bgcolor = T["panel"]
+        dlg.shape = ft.RoundedRectangleBorder(radius=20)
         dialogs.append(dlg)
         page.open(dlg)
 
@@ -875,7 +1120,6 @@ def main(page: ft.Page):
         return state["user"]["username"]
 
     def display_name(nick):
-        """Ник (отображаемое имя). @user показываем только там, где он нужен (профиль, поиск)."""
         u = state["user"]
         if u and nick == u["username"]:
             return u.get("name") or nick
@@ -892,29 +1136,130 @@ def main(page: ft.Page):
     def save_user():
         store.kv_set("user", state["user"])
 
-    def b64_image(b64, width=None, height=None, fit=None, radius=None):
-        return ft.Image(src_base64=b64, width=width, height=height, fit=fit or ft.ImageFit.CONTAIN, border_radius=radius)
+    def img_src(rel):
+        """Параметры источника для ft.Image. На ПК и телефоне — путь к файлу (картинка не гоняется через сокет
+        в base64, это и было главной причиной тормозов на больших чатах), в веб-режиме — base64."""
+        if not rel:
+            return None
+        p = abs_path(rel)
+        if not os.path.exists(p):
+            return None
+        if not page.web:
+            return {"src": p}
+        b64 = file_b64(rel)
+        return {"src_base64": b64} if b64 else None
 
-    def make_avatar_widget(nick, rel_path=None, radius=24):
-        b64 = file_b64(rel_path) if rel_path else None
-        if b64:
-            d = radius * 2
-            return ft.Container(
-                content=b64_image(b64, width=d, height=d, fit=ft.ImageFit.COVER),
-                width=d, height=d, border_radius=radius, clip_behavior=ft.ClipBehavior.ANTI_ALIAS)
-        return ft.CircleAvatar(content=ft.Text((display_name(nick)[:1] or "?").upper()), bgcolor="#2B5278", color="white",
-                               radius=radius)
+    def file_image(rel, width=None, height=None, fit=None, radius=None):
+        src = img_src(rel)
+        if not src:
+            return None
+        return ft.Image(**src, width=width, height=height, fit=fit or ft.ImageFit.CONTAIN, border_radius=radius,
+                        gapless_playback=True,
+                        error_content=ft.Icon(ft.Icons.BROKEN_IMAGE_OUTLINED, color=T["muted"]))
 
-    def confirm(title, text, on_yes):
+    def initials(nick):
+        name = display_name(nick).strip()
+        return (name[:1] or "?").upper()
+
+    def avatar_gradient(nick):
+        h = int(hashlib.md5(nick.encode("utf-8")).hexdigest()[:4], 16)
+        a, b = AVATAR_GRADIENTS[h % len(AVATAR_GRADIENTS)]
+        return ft.LinearGradient(begin=ft.alignment.top_left, end=ft.alignment.bottom_right, colors=[a, b])
+
+    def make_avatar_widget(nick, rel_path=None, radius=24, online=None):
+        d = radius * 2
+        img = file_image(rel_path, width=d, height=d, fit=ft.ImageFit.COVER) if rel_path else None
+        if img:
+            core = ft.Container(content=img, width=d, height=d, border_radius=radius,
+                                clip_behavior=ft.ClipBehavior.ANTI_ALIAS)
+        else:
+            core = ft.Container(content=ft.Text(initials(nick), size=max(11, int(radius * 0.8)),
+                                                weight=ft.FontWeight.BOLD, color="white"),
+                                width=d, height=d, border_radius=radius, alignment=ft.alignment.center,
+                                gradient=avatar_gradient(nick))
+        if online is None:
+            return core
+        dot = max(10, int(radius * 0.42))
+        return ft.Stack([core, ft.Container(width=dot, height=dot, border_radius=dot / 2, bgcolor=T["online"],
+                                            border=ft.border.all(2, T["panel"]), right=0, bottom=0,
+                                            visible=bool(online))], width=d, height=d)
+
+    def icon_btn(icon, on_click, tooltip=None, color=None, size=22):
+        return ft.IconButton(icon=icon, icon_color=color or T["muted"], icon_size=size, tooltip=tooltip,
+                             on_click=on_click)
+
+    def top_bar(controls, height_pad=8):
+        return ft.Container(
+            content=ft.Row(controls, spacing=4, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+            bgcolor=T["panel"],
+            padding=ft.padding.only(left=6, right=8, top=TOP_PAD, bottom=height_pad),
+            shadow=ft.BoxShadow(blur_radius=8, color=ft.Colors.with_opacity(0.18 if T["dark"] else 0.08, "black"),
+                                offset=ft.Offset(0, 2)),
+        )
+
+    def primary_button(text, on_click=None, icon=None, width=None, height=46, danger=False):
+        return ft.ElevatedButton(
+            text, icon=icon, on_click=on_click, width=width, height=height,
+            bgcolor=T["danger"] if danger else T["accent"], color="white",
+            style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=14), elevation=0))
+
+    def text_field(**kw):
+        kw.setdefault("border_radius", 14)
+        kw.setdefault("filled", True)
+        kw.setdefault("bgcolor", T["input"])
+        kw.setdefault("border_color", "transparent")
+        kw.setdefault("focused_border_color", T["accent"])
+        kw.setdefault("cursor_color", T["accent"])
+        kw.setdefault("color", T["text"])
+        return ft.TextField(**kw)
+
+    def confirm(title, text, on_yes, yes_text="Да", danger=True):
         def yes(e):
             close_dialog()
             on_yes()
         open_dialog(ft.AlertDialog(
-            title=ft.Text(title), content=ft.Text(text),
+            title=ft.Text(title, weight=ft.FontWeight.BOLD), content=ft.Text(text, color=T["muted"]),
             actions=[ft.TextButton("Отмена", on_click=lambda e: close_dialog()),
-                     ft.ElevatedButton("Да", on_click=yes, bgcolor="#C62828", color="white")]))
+                     ft.ElevatedButton(yes_text, on_click=yes, bgcolor=T["danger"] if danger else T["accent"],
+                                       color="white")]))
 
-    # ------------------------------------------------------------ контакты (TOFU: ключи запоминаются при первом контакте)
+    # ------------------------------------------------------------ полноэкранный слой (фото, истории)
+    # Раньше фото открывалось диалогом ПОВЕРХ диалога профиля: page.close(профиль) + page.open(фото) в одном
+    # обработчике. Во Flet 0.28 новый AlertDialog при открытии сам «закрывает предыдущий» (Navigator.pop),
+    # пока старый ещё в анимации закрытия — из-за двойного pop снимался не тот маршрут, и окно «зависало»
+    # (затемнение оставалось, кнопки не нажимались). Теперь профиль — отдельный экран, а фото/истории
+    # показываются слоем в page.overlay: никаких диалогов друг на друге.
+    layer = {"ctrl": None, "fab": None}
+
+    def show_layer(body, bg_opacity=0.96):
+        close_layer(update=False)
+        ctrl = ft.Container(content=body, left=0, top=0, right=0, bottom=0,
+                            bgcolor=ft.Colors.with_opacity(bg_opacity, "#000000"))
+        fab = page.floating_action_button
+        if fab is not None:
+            layer["fab"] = fab
+            fab.visible = False  # FAB у Scaffold рисуется поверх body — прячем, пока слой открыт
+        layer["ctrl"] = ctrl
+        page.overlay.append(ctrl)
+        safe_update()
+
+    def close_layer(update=True):
+        ctrl = layer["ctrl"]
+        layer["ctrl"] = None
+        if ctrl is not None and ctrl in page.overlay:
+            page.overlay.remove(ctrl)
+        fab = layer["fab"]
+        layer["fab"] = None
+        if fab is not None:
+            fab.visible = True
+        if update:
+            safe_update()
+
+    def layer_button(icon, on_click, tooltip=None):
+        return ft.IconButton(icon=icon, icon_color="white", tooltip=tooltip, on_click=on_click,
+                             style=ft.ButtonStyle(bgcolor=ft.Colors.with_opacity(0.12, "white")))
+
+    # ------------------------------------------------------------ контакты (TOFU)
 
     def store_contact_avatar(nick, avatar_b64, old_path):
         if not avatar_b64:
@@ -952,7 +1297,7 @@ def main(page: ft.Page):
             return c
         res = fetch_profiles([nick])
         if res == "ERROR":
-            return "ERROR"  # сеть, а не «нет такого пользователя» — handle_inbox повторит позже
+            return "ERROR"
         p = res.get(nick)
         if not p or not p.get("_valid"):
             return None
@@ -966,7 +1311,7 @@ def main(page: ft.Page):
             return
         for nick, p in res.items():
             if p and p.get("_valid") and pin_contact(p) == "changed":
-                show_notify(f"⚠ У {display_name(nick)} изменился ключ шифрования! Сверь отпечатки.")
+                show_notify(f"⚠ У {display_name(nick)} изменился ключ шифрования! Сверь отпечатки.", error=True)
         refresh_chats_list()
         if state["screen"] == "chat" and state["active_peer"]:
             update_peer_ui(state["active_peer"])
@@ -977,8 +1322,8 @@ def main(page: ft.Page):
         if ui["net_dot"] is None or state["screen"] != "chats":
             return
         net = str(state["net"])
-        ui["net_dot"].color = {"online": "#4CAF50", "connecting": "#FFA726"}.get(net, "#EF5350")
-        ui["net_label"].value = {"online": "онлайн", "connecting": "переподключение…"}.get(net, "нет сети")
+        ui["net_dot"].bgcolor = {"online": T["online"], "connecting": "#FFA726"}.get(net, T["danger"])
+        ui["net_label"].value = {"online": "в сети", "connecting": "подключение…"}.get(net, "нет соединения")
         safe_update()
 
     def refresh_chat_status():
@@ -987,24 +1332,26 @@ def main(page: ft.Page):
         if lbl is None or state["screen"] != "chat" or not peer:
             return
         if typing_until.get(peer, 0) > time.time():
-            lbl.value, lbl.color = "печатает...", "#64B5F6"
+            lbl.value, lbl.color = "печатает…", T["link"]
         elif state["peer_online"].get(peer):
-            lbl.value, lbl.color = "в сети", "#4CAF50"
+            lbl.value, lbl.color = "в сети", T["online"]
         else:
-            lbl.value, lbl.color = "не в сети", "#8E9BA8"
+            lbl.value, lbl.color = "не в сети", T["muted"]
         safe_update()
 
-    TICKS = {
-        ST_PENDING: (ft.Icons.SCHEDULE, "#8E9BA8"),
-        ST_SENT: (ft.Icons.DONE, "#8E9BA8"),
-        ST_DELIVERED: (ft.Icons.DONE_ALL, "#8E9BA8"),
-        ST_READ: (ft.Icons.DONE_ALL, "#64B5F6"),
-    }
+    def tick_style(status):
+        muted = ft.Colors.with_opacity(0.6, T["bubble_out_text"])
+        return {
+            ST_PENDING: (ft.Icons.SCHEDULE, muted),
+            ST_SENT: (ft.Icons.DONE, muted),
+            ST_DELIVERED: (ft.Icons.DONE_ALL, muted),
+            ST_READ: (ft.Icons.DONE_ALL, "#4FC3F7" if T["dark"] else T["accent"]),
+        }.get(status, (ft.Icons.DONE, muted))
 
     def update_tick(msg_id, status):
         icon = chat_view["ticks"].get(msg_id)
         if icon is not None:
-            icon.name, icon.color = TICKS.get(status, TICKS[ST_SENT])
+            icon.name, icon.color = tick_style(status)
             safe_update()
 
     # ------------------------------------------------------------ отправка пакетов
@@ -1050,7 +1397,7 @@ def main(page: ft.Page):
         if not u:
             return None
         if online and u.get("hide_online"):
-            online = False  # приватность: «в сети» не показываем никому
+            online = False
         return publish_raw(t_status(me()), json.dumps({"online": bool(online), "ts": int(time.time())}).encode(),
                            retain=True)
 
@@ -1089,14 +1436,14 @@ def main(page: ft.Page):
             state["net"] = "online"
             topics = [(t_inbox(my_nick), 1), (t_typing(my_nick), 0), (t_story(my_nick), 0)]
             for peer in set(store.chat_peers()) | {c["nick"] for c in store.contacts()}:
-                topics += [(t_status(peer), 1), (t_story(peer), 0), (t_registry(peer), 1)]  # registry: аватар/ник приходят сами
+                topics += [(t_status(peer), 1), (t_story(peer), 0), (t_registry(peer), 1)]
             client.subscribe(topics)
             publish_status(True)
             update_net_indicator()
 
         def on_disconnect(client, userdata, disconnect_flags=None, reason_code=None, properties=None):
             if state["client"] is client:
-                state["net"] = "connecting"  # paho переподключается сам
+                state["net"] = "connecting"
                 update_net_indicator()
 
         def on_publish(client, userdata, mid, reason_code=None, properties=None):
@@ -1123,15 +1470,16 @@ def main(page: ft.Page):
             elif topic.startswith(f"{TOPIC_ROOT}/registry/"):
                 q.put(("profile", nick, msg.payload))
 
-        client = new_client(f"catchat_v3_{my_nick}", persistent=True)
-        # LWT: если приложение умрёт без «до свидания», брокер сам объявит нас офлайн
+        # Раньше client_id был одинаковым на всех устройствах (catchat_v3_<ник>): если войти с ПК и телефона
+        # одновременно, брокер выкидывал одно устройство при подключении другого — и так по кругу.
+        client = new_client(f"catchat_v3_{my_nick}_{device_id}", persistent=True)
         client.will_set(t_status(my_nick), json.dumps({"online": False, "ts": int(time.time())}), qos=1, retain=True)
         client.reconnect_delay_set(1, 30)
         client.on_connect, client.on_disconnect = on_connect, on_disconnect
         client.on_message, client.on_publish = on_message, on_publish
         state["net"] = "connecting"
         state["client"] = client
-        client.connect_async(MQTT_HOST, MQTT_PORT, MQTT_KEEPALIVE)  # не падает, если сети нет прямо сейчас
+        client.connect_async(MQTT_HOST, MQTT_PORT, MQTT_KEEPALIVE)
         client.loop_start()
 
     def stop_mqtt():
@@ -1181,10 +1529,14 @@ def main(page: ft.Page):
         if not payload or not store.get_contact(nick):
             return
         try:
-            state["peer_online"][nick] = bool(json.loads(payload.decode("utf-8")).get("online"))
+            online = bool(json.loads(payload.decode("utf-8")).get("online"))
         except Exception:
             return
+        changed = state["peer_online"].get(nick) != online
+        state["peer_online"][nick] = online
         refresh_chat_status()
+        if changed:
+            refresh_chats_list()  # зелёная точка на аватарке в списке
 
     def handle_typing(payload):
         env = json.loads(payload.decode("utf-8"))
@@ -1198,7 +1550,9 @@ def main(page: ft.Page):
             return
         typing_until[sender] = time.time() + TYPING_TTL
         refresh_chat_status()
-        threading.Timer(TYPING_TTL + 0.3, refresh_chat_status).start()
+        tm = threading.Timer(TYPING_TTL + 0.3, refresh_chat_status)
+        tm.daemon = True
+        tm.start()
 
     def update_peer_ui(nick):
         """Подтягивает свежие аватар/ник собеседника в открытом экране."""
@@ -1213,7 +1567,6 @@ def main(page: ft.Page):
             safe_update()
 
     def handle_profile(nick, payload):
-        """Живое обновление профиля контакта из реестра (retained-сообщение приходит и при подписке)."""
         if not payload or not valid_nick(nick) or nick == me() or not store.get_contact(nick):
             return
         try:
@@ -1223,21 +1576,21 @@ def main(page: ft.Page):
         except Exception:
             return
         if pin_contact(prof) == "changed":
-            show_notify(f"⚠ У {display_name(nick)} изменился ключ шифрования! Сверь отпечатки.")
+            show_notify(f"⚠ У {display_name(nick)} изменился ключ шифрования! Сверь отпечатки.", error=True)
         update_peer_ui(nick)
 
     def handle_story(author, payload):
         if not valid_nick(author):
             return
         old = store.get_story(author)
-        if not payload:  # пустой retained = история удалена
+        if not payload:
             if old:
                 cache_remove(old.get("media_path"))
             store.delete_story(author)
         else:
-            if payload[:1] == b"{":  # текстовая история: JSON, формат совместим со старыми версиями
+            if payload[:1] == b"{":
                 story, data = json.loads(payload.decode("utf-8")), b""
-            else:  # фото/видео: бинарный кадр «метаданные + файл»
+            else:
                 story, data = unpack_frame(payload)
             if not isinstance(story, dict) or story.get("author") != author:
                 return
@@ -1265,7 +1618,7 @@ def main(page: ft.Page):
             story["media_path"] = None
             if kind != "text":
                 ext = safe_ext("x." + str(story.get("ext", "")), ".jpg" if kind == "image" else ".mp4")
-                name = f"story_{author}_{story['sha'][:12]}{ext}"  # sha проверен выше — имя безопасно
+                name = f"story_{author}_{story['sha'][:12]}{ext}"
                 rel = f"{CACHE_REL}/{name}"
                 if not os.path.exists(abs_path(rel)):
                     cache_write(name, data)
@@ -1283,10 +1636,12 @@ def main(page: ft.Page):
         if not valid_nick(sender) or sender == me():
             return
         contact = get_peer_keys(sender)
-        if contact == "ERROR":  # нет связи с реестром: QoS 1 уже подтверждён брокеру, поэтому не теряем — повторим
+        if contact == "ERROR":
             q_now = state["queue"]
             if tries < 5 and q_now is not None:
-                threading.Timer(8.0, lambda: q_now.put(("inbox", payload, tries + 1))).start()
+                tm = threading.Timer(8.0, lambda: q_now.put(("inbox", payload, tries + 1)))
+                tm.daemon = True
+                tm.start()
             return
         if not contact:
             return
@@ -1303,9 +1658,9 @@ def main(page: ft.Page):
         if mtype not in MSG_TYPES:
             return
         msg_id = env.get("id")
-        if not valid_msg_id(msg_id):  # id идёт в имя файла: '../' от контакта не пройдёт
+        if not valid_msg_id(msg_id):
             return
-        if store.has_message(msg_id):  # повторная доставка QoS 1
+        if store.has_message(msg_id):
             send_ack(sender, msg_id, "delivered")
             return
         try:
@@ -1324,7 +1679,7 @@ def main(page: ft.Page):
             if not data.startswith(b"GIF8"):
                 return
             file_path = cache_write(f"{msg_id}.gif", data)
-        else:  # file | video
+        else:
             filename = safe_filename(meta.get("filename"))
             file_path = cache_write(f"{msg_id}_{filename}", data)
 
@@ -1339,11 +1694,10 @@ def main(page: ft.Page):
 
         send_ack(sender, msg_id, "delivered")
         if is_open and chat_view["list"] is not None:
-            chat_view["list"].controls.append(build_bubble(msg))
-            safe_update()
+            append_bubble(msg)
             send_ack(sender, msg_id, "read")
         else:
-            show_notify(f"Новое от {display_name(sender)}: {msg_preview(msg)[:30]}")
+            show_notify(f"💬 {display_name(sender)}: {msg_preview(msg)[:40]}")
             refresh_chats_list()
 
     # ------------------------------------------------------------ отправка сообщений
@@ -1351,10 +1705,10 @@ def main(page: ft.Page):
     def send_outgoing(peer, mtype, text=None, filename=None, data=b""):
         contact = store.get_contact(peer)
         if not contact:
-            show_notify("Нет ключей собеседника. Найди его заново через поиск.")
+            show_notify("Нет ключей собеседника. Найди его заново через поиск.", error=True)
             return False
         if not state["client"]:
-            show_notify("Нет соединения — не отправлено")
+            show_notify("Нет соединения — не отправлено", error=True)
             return False
         msg_id = uuid.uuid4().hex
         now = time.time()
@@ -1363,7 +1717,7 @@ def main(page: ft.Page):
                                      pack_frame(meta, data), now)
         payload = json.dumps(env).encode("utf-8")
         if len(payload) > 1_000_000:
-            show_notify("Слишком большое вложение")
+            show_notify("Слишком большое вложение", error=True)
             return False
 
         file_path = None
@@ -1375,18 +1729,17 @@ def main(page: ft.Page):
             file_path = cache_write(f"{msg_id}_{safe_filename(filename)}", data)
         msg = {"id": msg_id, "peer": peer, "sender": me(), "type": mtype, "text": text, "file_path": file_path,
                "filename": filename, "ts": now, "status": ST_PENDING, "is_read": 1}
-        store.add_message(msg)  # сначала в БД, чтобы on_publish не опередил запись
+        store.add_message(msg)
 
         info = publish_raw(t_inbox(peer), payload, qos=1)
         if info is None:
             store.delete_message(msg_id)
             cache_remove(file_path)
-            show_notify("Нет соединения — не отправлено")
+            show_notify("Нет соединения — не отправлено", error=True)
             return False
         track_publish(info, msg_id)
         if state["screen"] == "chat" and state["active_peer"] == peer and chat_view["list"] is not None:
-            chat_view["list"].controls.append(build_bubble(msg))
-            safe_update()
+            append_bubble(msg)
         return True
 
     def handle_chat_file(path, name):
@@ -1397,7 +1750,7 @@ def main(page: ft.Page):
         try:
             size = os.path.getsize(path)
         except Exception:
-            show_notify("Не удалось прочитать файл")
+            show_notify("Не удалось прочитать файл", error=True)
             return
         if ext == ".gif":
             kind = "gif"
@@ -1409,9 +1762,11 @@ def main(page: ft.Page):
             kind = "file"
 
         if kind == "image":
-            data = compress_image_bytes(path, max_size=900, quality=75)
+            data = compress_image_bytes(path, max_size=1280, quality=78)
+            if data and len(data) > MAX_FILE_BYTES:
+                data = compress_image_bytes(path, max_size=900, quality=72)
             if not data:
-                show_notify("Ошибка обработки фото")
+                show_notify("Ошибка обработки фото", error=True)
                 return
             send_outgoing(peer, "image", filename=safe_filename(name), data=data)
             return
@@ -1419,15 +1774,17 @@ def main(page: ft.Page):
         if size > MAX_FILE_BYTES:
             label = {"gif": "GIF", "video": "Видео"}.get(kind, "Файл")
             extra = " — лимит MQTT-брокера" if kind == "video" else ""
-            show_notify(f"{label} слишком большой (макс {MAX_FILE_BYTES // 1000} КБ){extra}")
+            show_notify(f"{label} слишком большой (макс {MAX_FILE_BYTES // 1000} КБ){extra}", error=True)
             return
         try:
             with open(path, "rb") as f:
                 data = f.read()
         except Exception:
             traceback.print_exc()
-            show_notify("Не удалось прочитать файл")
+            show_notify("Не удалось прочитать файл", error=True)
             return
+        if kind == "gif" and not data.startswith(b"GIF8"):
+            kind = "file"  # файл с расширением .gif, но не GIF — получатель такой отбросил бы
         send_outgoing(peer, kind, filename=safe_filename(name), data=data)
 
     def save_to_downloads(rel, filename):
@@ -1438,7 +1795,14 @@ def main(page: ft.Page):
             show_notify(f"Сохранено: {dst}")
         except Exception:
             traceback.print_exc()
-            show_notify("Ошибка сохранения файла")
+            show_notify("Ошибка сохранения файла", error=True)
+
+    def open_file_external(rel):
+        if not rel or not os.path.exists(abs_path(rel)):
+            show_notify("Файл не найден", error=True)
+            return
+        if not open_external(abs_path(rel)):
+            show_notify("Не удалось открыть файл", error=True)
 
     def save_gif_to_library(rel):
         """Копия в cache/gif_*.gif — «Мои GIF» не пропадают при удалении чата."""
@@ -1450,47 +1814,83 @@ def main(page: ft.Page):
             show_notify("GIF сохранён в «Мои GIF»")
         except Exception:
             traceback.print_exc()
-            show_notify("Не удалось сохранить GIF")
+            show_notify("Не удалось сохранить GIF", error=True)
 
-    def open_image(rel, fname=None, gif=False):
-        b64 = file_b64(rel)
-        if not b64:
-            show_notify("Файл не найден")
+    # ------------------------------------------------------------ просмотр фото / GIF / видео
+
+    def open_image(rel, fname=None, gif=False, title=None, subtitle=None):
+        src = img_src(rel)
+        if not src:
+            show_notify("Файл не найден", error=True)
             return
         fname = fname or os.path.basename(rel).split("_", 1)[-1]
-        actions = []
+        img = ft.Image(**src, fit=ft.ImageFit.CONTAIN, gapless_playback=True,
+                       error_content=ft.Icon(ft.Icons.BROKEN_IMAGE_OUTLINED, color="white54", size=48))
+        viewer = ft.InteractiveViewer(content=ft.Container(content=img, alignment=ft.alignment.center, expand=True),
+                                      min_scale=1, max_scale=8, boundary_margin=40, expand=True)
+        buttons = []
         if gif:
-            actions.append(ft.TextButton("В «Мои GIF»", on_click=lambda e: save_gif_to_library(rel)))
-        actions += [ft.TextButton("Сохранить", on_click=lambda e: save_to_downloads(rel, fname)),
-                    ft.TextButton("Закрыть", on_click=lambda e: close_dialog())]
-        open_dialog(ft.AlertDialog(
-            content=ft.Container(content=b64_image(b64, width=340, fit=ft.ImageFit.CONTAIN), width=340),
-            actions=actions))
+            buttons.append(layer_button(ft.Icons.BOOKMARK_ADD_OUTLINED, lambda e: save_gif_to_library(rel),
+                                        "В «Мои GIF»"))
+        if is_desktop:
+            buttons.append(layer_button(ft.Icons.OPEN_IN_NEW, lambda e: open_file_external(rel), "Открыть в программе"))
+        buttons.append(layer_button(ft.Icons.DOWNLOAD, lambda e: save_to_downloads(rel, fname), "Сохранить"))
+        buttons.append(layer_button(ft.Icons.CLOSE, lambda e: close_layer(), "Закрыть (Esc)"))
+        head = [ft.Column([ft.Text(title or ("GIF" if gif else "Фото"), color="white", size=16,
+                                   weight=ft.FontWeight.BOLD, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
+                           ft.Text(subtitle or "Колесо мыши / щипок — масштаб", color="white60", size=11)],
+                          spacing=0, expand=True)]
+        show_layer(ft.Stack([
+            ft.Container(content=viewer, left=0, top=0, right=0, bottom=0,
+                         padding=ft.padding.only(top=TOP_PAD + 56, bottom=16, left=8, right=8)),
+            ft.Container(content=ft.Row(head + buttons, spacing=6), left=0, right=0, top=0,
+                         padding=ft.padding.only(left=16, right=10, top=TOP_PAD, bottom=10),
+                         gradient=ft.LinearGradient(begin=ft.alignment.top_center, end=ft.alignment.bottom_center,
+                                                    colors=["#CC000000", "#00000000"])),
+        ]))
 
     def video_widget(rel, width, height):
-        """Плеер из пакета flet-video. None, если пакета нет или файл не создался."""
+        """Плеер из пакета flet-video (работает в собранном приложении). None, если пакета нет."""
         if ftv is None or not rel or not os.path.exists(abs_path(rel)):
             return None
         try:
             return ft.Container(
                 content=ftv.Video(expand=True, playlist=[ftv.VideoMedia(abs_path(rel))], autoplay=True,
                                   show_controls=True),
-                width=width, height=height, bgcolor="black")
+                width=width, height=height, bgcolor="black", border_radius=16,
+                clip_behavior=ft.ClipBehavior.ANTI_ALIAS)
         except Exception:
             traceback.print_exc()
             return None
 
     def open_video(rel, fname="video.mp4"):
         if not rel or not os.path.exists(abs_path(rel)):
-            show_notify("Файл не найден")
+            show_notify("Файл не найден", error=True)
             return
-        w = video_widget(rel, 320, 420)
-        content = w or ft.Text("Встроенный плеер недоступен (не установлен пакет flet-video). "
-                               "Видео можно сохранить на устройство.", size=13, width=300)
-        open_dialog(ft.AlertDialog(
-            content=content,
-            actions=[ft.TextButton("Сохранить", on_click=lambda e: save_to_downloads(rel, fname)),
-                     ft.TextButton("Закрыть", on_click=lambda e: close_dialog())]))
+        if is_desktop:
+            # При запуске `python main.py` в обычном клиенте Flet нет расширения flet-video — вместо плеера был бы
+            # красный «Unknown control». На ПК надёжнее открыть видео системным плеером.
+            if open_external(abs_path(rel)):
+                return
+        W = min(int((page.width or 420) - 32), 520)
+        H = min(int((page.height or 750) - 160), 720)
+        w = video_widget(rel, W, H)
+        content = w or ft.Container(
+            content=ft.Column([ft.Icon(ft.Icons.VIDEOCAM_OFF_OUTLINED, color="white54", size=48),
+                               ft.Text("Встроенный плеер недоступен. Видео можно сохранить на устройство.",
+                                       color="white70", text_align=ft.TextAlign.CENTER)],
+                              horizontal_alignment=ft.CrossAxisAlignment.CENTER, tight=True),
+            width=W, padding=30)
+        show_layer(ft.Stack([
+            ft.Container(content=content, left=0, top=0, right=0, bottom=0, alignment=ft.alignment.center,
+                         padding=ft.padding.only(top=TOP_PAD + 50)),
+            ft.Container(content=ft.Row([ft.Text(fname, color="white", size=15, weight=ft.FontWeight.BOLD,
+                                                 expand=True, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
+                                         layer_button(ft.Icons.DOWNLOAD, lambda e: save_to_downloads(rel, fname),
+                                                      "Сохранить"),
+                                         layer_button(ft.Icons.CLOSE, lambda e: close_layer(), "Закрыть")]),
+                         left=0, right=0, top=0, padding=ft.padding.only(left=16, right=10, top=TOP_PAD, bottom=8)),
+        ]))
 
     # Файловый диалог (Flet 0.28): результат приходит в on_result, пикер живёт в page.overlay
     picker_cb = {"fn": None}
@@ -1501,7 +1901,7 @@ def main(page: ft.Page):
             return
         f = e.files[0]
         if not f.path:
-            show_notify("Не удалось получить путь к файлу")
+            show_notify("Не удалось получить путь к файлу", error=True)
             return
         page.run_thread(fn, f.path, f.name)
 
@@ -1510,69 +1910,131 @@ def main(page: ft.Page):
     page.update()
 
     def pick_file(callback, kind="any"):
-        """kind: any | image | video"""
+        """kind: any | image | video | gif"""
         picker_cb["fn"] = callback
+        if kind == "gif":
+            file_picker.pick_files(allow_multiple=False, file_type=ft.FilePickerFileType.CUSTOM,
+                                   allowed_extensions=["gif"])
+            return
         file_picker.pick_files(
             allow_multiple=False,
             file_type={"image": ft.FilePickerFileType.IMAGE,
                        "video": ft.FilePickerFileType.VIDEO}.get(kind, ft.FilePickerFileType.ANY))
 
-    # ------------------------------------------------------------ чат
+    # ------------------------------------------------------------ чат: пузыри сообщений
+
+    def bubble_side_pad():
+        """Сколько места оставить с противоположной стороны — пузырь не шире ~75% окна и не шире 560 px."""
+        w = page.width or 420
+        return int(max(48, w - 600, w * 0.22))
+
+    def date_chip(ts):
+        return ft.Row([ft.Container(
+            content=ft.Text(fmt_day(ts), size=12, color="white", weight=ft.FontWeight.W_500),
+            bgcolor=ft.Colors.with_opacity(0.35, "black"), border_radius=12,
+            padding=ft.padding.symmetric(horizontal=12, vertical=4))], alignment=ft.MainAxisAlignment.CENTER)
 
     def build_bubble(m):
         is_me = (m["sender"] == me())
         mtype = m.get("type", "text")
+        fs = int(appearance.get("font_size") or 15)
+        fg = T["bubble_out_text"] if is_me else T["text"]
+        meta_color = ft.Colors.with_opacity(0.6, fg)
+        media_only = False
 
         if mtype in ("image", "gif"):
-            b64 = file_b64(m["file_path"]) if m.get("file_path") else None
-            if b64:
+            rel = m.get("file_path")
+            img = file_image(rel, width=260, fit=ft.ImageFit.CONTAIN, radius=12) if rel else None
+            if img:
+                media_only = True
+                layers = [img]
+                if mtype == "gif":
+                    layers.append(ft.Container(content=ft.Text("GIF", size=10, color="white", weight=ft.FontWeight.BOLD),
+                                               bgcolor=ft.Colors.with_opacity(0.55, "black"), border_radius=6,
+                                               padding=ft.padding.symmetric(horizontal=6, vertical=2), left=8, top=8))
                 content_widget = ft.Container(
-                    content=b64_image(b64, width=220, radius=10),
-                    on_click=lambda e, r=m["file_path"], g=(mtype == "gif"): open_image(r, gif=g))
+                    content=ft.Stack(layers) if len(layers) > 1 else img, border_radius=12,
+                    clip_behavior=ft.ClipBehavior.ANTI_ALIAS, ink=True,
+                    on_click=lambda e, r=rel, g=(mtype == "gif"): open_image(
+                        r, gif=g, title=display_name(m["sender"]), subtitle=fmt_day(m["ts"]) + ", " + fmt_time(m["ts"])))
             else:
-                content_widget = ft.Text("[изображение удалено]", size=13, color="#8E9BA8")
+                content_widget = ft.Text("[изображение удалено]", size=13, color=meta_color, italic=True)
         elif mtype == "video":
             vname = m.get("filename") or "video.mp4"
             content_widget = ft.Container(
                 content=ft.Row([
-                    ft.Icon(ft.Icons.PLAY_CIRCLE_FILL, size=40, color="white"),
-                    ft.Column([ft.Text("Видео", size=14, color="white", weight=ft.FontWeight.BOLD),
-                               ft.Text(vname, size=12, color="#B0BEC5", max_lines=1,
-                                       overflow=ft.TextOverflow.ELLIPSIS)],
-                              spacing=0, tight=True, expand=True),
-                ], spacing=10),
-                width=230, padding=6, border_radius=10, bgcolor=ft.Colors.with_opacity(0.25, "black"),
+                    ft.Container(content=ft.Icon(ft.Icons.PLAY_ARROW_ROUNDED, size=30, color="white"),
+                                 width=46, height=46, border_radius=23, bgcolor=T["accent"],
+                                 alignment=ft.alignment.center),
+                    ft.Column([ft.Text("Видео", size=14, color=fg, weight=ft.FontWeight.BOLD),
+                               ft.Text(vname, size=12, color=meta_color, max_lines=1,
+                                       overflow=ft.TextOverflow.ELLIPSIS)], spacing=0, tight=True, width=160),
+                ], spacing=10, tight=True),
+                padding=4, border_radius=12, ink=True,
                 on_click=lambda e, r=m.get("file_path"), fn=vname: open_video(r, fn))
         elif mtype == "file":
             fname = m.get("filename") or "file"
+            rel = m.get("file_path")
+            try:
+                size_txt = fmt_size(os.path.getsize(abs_path(rel))) if rel else ""
+            except Exception:
+                size_txt = "файл удалён"
+            actions = [ft.IconButton(icon=ft.Icons.DOWNLOAD_ROUNDED, icon_color=fg, tooltip="Сохранить в Загрузки",
+                                     on_click=lambda e, r=rel, fn=fname: save_to_downloads(r, fn))]
+            if is_desktop:
+                actions.insert(0, ft.IconButton(icon=ft.Icons.OPEN_IN_NEW, icon_color=fg, tooltip="Открыть",
+                                                on_click=lambda e, r=rel: open_file_external(r)))
             content_widget = ft.Row([
-                ft.Icon(ft.Icons.INSERT_DRIVE_FILE, color="white"),
-                ft.Text(fname, size=14, color="white", expand=True),
-                ft.IconButton(icon=ft.Icons.DOWNLOAD, icon_color="#64B5F6",
-                              on_click=lambda e, r=m.get("file_path"), fn=fname: save_to_downloads(r, fn)),
-            ], width=230)
+                ft.Container(content=ft.Icon(ft.Icons.INSERT_DRIVE_FILE_ROUNDED, color="white", size=22),
+                             width=42, height=42, border_radius=21, bgcolor=T["accent"],
+                             alignment=ft.alignment.center),
+                ft.Column([ft.Text(fname, size=14, color=fg, weight=ft.FontWeight.W_500, max_lines=2,
+                                   overflow=ft.TextOverflow.ELLIPSIS),
+                           ft.Text(size_txt, size=11, color=meta_color)], spacing=1, tight=True, width=150),
+                *actions,
+            ], spacing=8, tight=True)
         else:
-            text = m.get("text") or ""
-            # Text внутри Container не переносится сам — для длинных сообщений ограничиваем ширину
-            content_widget = ft.Text(text, size=15, color="white", selectable=True,
-                                     width=260 if len(text) > 28 else None)
+            content_widget = ft.Text(m.get("text") or "", size=fs, color=fg, selectable=True)
 
-        footer = [ft.Text(fmt_time(m["ts"]), size=10, color="#8E9BA8")]
+        footer = [ft.Text(fmt_time(m["ts"]), size=10, color=meta_color)]
         if is_me:
-            icon_name, color = TICKS.get(m.get("status", ST_PENDING), TICKS[ST_SENT])
+            icon_name, color = tick_style(m.get("status", ST_PENDING))
             tick = ft.Icon(icon_name, size=14, color=color)
             chat_view["ticks"][m["id"]] = tick
             footer.append(tick)
 
+        r_big, r_small = 18, 5
         bubble = ft.Container(
             content=ft.Column([content_widget,
-                               ft.Row(footer, spacing=4, alignment=ft.MainAxisAlignment.END, tight=True)],
-                              tight=True, spacing=3),
-            bgcolor="#2B5278" if is_me else "#182533",
-            padding=ft.padding.symmetric(horizontal=12, vertical=8),
-            border_radius=15,
+                               ft.Row(footer, spacing=3, alignment=ft.MainAxisAlignment.END, tight=True)],
+                              tight=True, spacing=3,
+                              horizontal_alignment=ft.CrossAxisAlignment.END),
+            bgcolor=T["bubble_out"] if is_me else T["bubble_in"],
+            padding=ft.padding.all(4) if media_only else ft.padding.only(left=12, right=10, top=7, bottom=5),
+            border_radius=ft.border_radius.only(top_left=r_big, top_right=r_big,
+                                                bottom_left=r_big if is_me else r_small,
+                                                bottom_right=r_small if is_me else r_big),
+            shadow=ft.BoxShadow(blur_radius=3, color=ft.Colors.with_opacity(0.15, "black"), offset=ft.Offset(0, 1)),
         )
-        return ft.Row([bubble], alignment=ft.MainAxisAlignment.END if is_me else ft.MainAxisAlignment.START)
+        # Column с выравниванием даёт пузырю «мягкую» ширину: короткий текст — узкий пузырь, длинный
+        # переносится по ширине окна. Раньше ширина была жёстко 260 px, и на ПК длинные сообщения были «столбиком».
+        pad = bubble_side_pad()
+        return ft.Container(
+            content=ft.Column([bubble], horizontal_alignment=ft.CrossAxisAlignment.END if is_me
+                              else ft.CrossAxisAlignment.START, spacing=0),
+            padding=ft.padding.only(left=pad) if is_me else ft.padding.only(right=pad))
+
+    def append_bubble(msg):
+        with render_lock:  # входящее приходит из фонового потока — не мешаем перерисовке экрана
+            lst = chat_view["list"]
+            if lst is None or state["screen"] != "chat" or chat_view.get("peer") != msg["peer"]:
+                return
+            d = day_key(msg["ts"])
+            if d != chat_view.get("last_day"):
+                lst.controls.append(date_chip(msg["ts"]))
+                chat_view["last_day"] = d
+            lst.controls.append(build_bubble(msg))
+            safe_update()
 
     def mark_chat_read(peer):
         rows = store.unread_incoming(peer, me())
@@ -1587,31 +2049,87 @@ def main(page: ft.Page):
             return
         alert = peer in state["key_alerts"]
         open_dialog(ft.AlertDialog(
-            title=ft.Text("Проверка ключей"),
+            title=ft.Row([ft.Icon(ft.Icons.VERIFIED_USER, color=T["online"] if not alert else T["danger"]),
+                          ft.Text("Проверка ключей", weight=ft.FontWeight.BOLD)], spacing=8),
             content=ft.Column([
                 ft.Text("⚠ Ключ собеседника изменился! Сообщения шифруются старым, ранее проверенным ключом."
-                        if alert else "Сверь отпечаток с собеседником по другому каналу — так исключается подмена.",
-                        size=12, color="#EF5350" if alert else "#8E9BA8"),
-                ft.Text(f"{display_name(peer)} (@{peer}):", size=12), ft.Text(fingerprint(c["enc_pub"], c["sign_pub"]), selectable=True, size=13),
-                ft.Text("Твой отпечаток:", size=12),
-                ft.Text(fingerprint(ident["enc_pub"], ident["sign_pub"]), selectable=True, size=13),
-            ], tight=True, spacing=6),
+                        if alert else "Сверь отпечатки с собеседником по другому каналу — так исключается подмена.",
+                        size=12, color=T["danger"] if alert else T["muted"]),
+                ft.Container(height=4),
+                ft.Text(f"{display_name(peer)} (@{peer})", size=12, color=T["muted"]),
+                ft.Container(content=ft.Text(fingerprint(c["enc_pub"], c["sign_pub"]), selectable=True, size=13,
+                                             font_family="monospace"),
+                             bgcolor=T["input"], padding=10, border_radius=10),
+                ft.Text("Твой отпечаток", size=12, color=T["muted"]),
+                ft.Container(content=ft.Text(fingerprint(ident["enc_pub"], ident["sign_pub"]), selectable=True,
+                                             size=13, font_family="monospace"),
+                             bgcolor=T["input"], padding=10, border_radius=10),
+            ], tight=True, spacing=6, width=320),
             actions=[ft.TextButton("Закрыть", on_click=lambda e: close_dialog())]))
+
+    def wallpaper_wrap(content, for_list=False):
+        """Фон чата: градиент или своя картинка + затемнение и размытие (Настройки → Оформление)."""
+        a = appearance
+        wid = a.get("wallpaper") or "none"
+        if (for_list and not a.get("wall_in_list")) or wid == "none":
+            return ft.Container(content=content, expand=True, bgcolor=T["bg"])
+        outer = ft.Container(expand=True, bgcolor=T["bg"])
+        if wid == "custom":
+            src = img_src(a.get("wall_path"))
+            if not src:
+                return ft.Container(content=content, expand=True, bgcolor=T["bg"])
+            outer.image = ft.DecorationImage(fit=ft.ImageFit.COVER, **src)
+        elif wid in WALLPAPERS:
+            outer.gradient = ft.LinearGradient(begin=ft.alignment.top_left, end=ft.alignment.bottom_right,
+                                               colors=WALLPAPERS[wid][1])
+        else:
+            return ft.Container(content=content, expand=True, bgcolor=T["bg"])
+        dim = float(a.get("wall_dim") or 0)
+        inner = ft.Container(content=content, expand=True,
+                             bgcolor=ft.Colors.with_opacity(dim, T["bg"]) if dim > 0 else None)
+        blur = float(a.get("wall_blur") or 0)
+        if blur > 0:
+            inner.blur = ft.Blur(blur, blur, ft.BlurTileMode.MIRROR)
+        outer.content = inner
+        return outer
+
+    # ------------------------------------------------------------ чат: экран
 
     @locked
     def render_chat_room(peer_nick):
+        close_layer(update=False)
         state["screen"] = "chat"
         state["active_peer"] = peer_nick
         page.clean()
         page.floating_action_button = None
+        fs = int(appearance.get("font_size") or 15)
 
-        chat_list = ft.ListView(expand=True, spacing=10, auto_scroll=True, padding=15)
-        chat_view.update({"list": chat_list, "peer": peer_nick, "ticks": {}})
-        for m in store.messages(peer_nick):
+        chat_list = ft.ListView(expand=True, spacing=6, auto_scroll=True,
+                                padding=ft.padding.symmetric(horizontal=10, vertical=12))
+        chat_view.update({"list": chat_list, "peer": peer_nick, "ticks": {}, "last_day": None})
+        msgs = store.messages(peer_nick)
+        for m in msgs:
+            d = day_key(m["ts"])
+            if d != chat_view["last_day"]:
+                chat_list.controls.append(date_chip(m["ts"]))
+                chat_view["last_day"] = d
             chat_list.controls.append(build_bubble(m))
+        if not msgs:
+            chat_list.controls.append(ft.Container(
+                content=ft.Column([
+                    ft.Text("👋", size=44),
+                    ft.Text("Сообщений пока нет", size=15, color="white", weight=ft.FontWeight.BOLD),
+                    ft.Text("Напиши первым — всё шифруется на устройствах", size=12, color="white70",
+                            text_align=ft.TextAlign.CENTER),
+                ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, tight=True, spacing=4),
+                bgcolor=ft.Colors.with_opacity(0.35, "black"), border_radius=18, padding=20,
+                margin=ft.margin.only(top=60, left=40, right=40)))
 
-        msg_input = ft.TextField(hint_text="Сообщение...", expand=True, border_radius=20,
-                                 bgcolor="#17212B", border_color="transparent")
+        msg_input = ft.TextField(
+            hint_text="Сообщение", expand=True, multiline=True, min_lines=1, max_lines=6, shift_enter=True,
+            border=ft.InputBorder.NONE, text_size=fs, color=T["text"], cursor_color=T["accent"],
+            hint_style=ft.TextStyle(color=T["faint"]),
+            content_padding=ft.padding.symmetric(horizontal=4, vertical=12))
 
         def send_click(e):
             text = (msg_input.value or "").strip()
@@ -1629,18 +2147,6 @@ def main(page: ft.Page):
             if (msg_input.value or "").strip():
                 send_typing(peer_nick)
 
-        def attach_click(e):
-            def go(kind):
-                close_dialog()
-                pick_file(handle_chat_file, kind)
-            open_dialog(ft.AlertDialog(
-                title=ft.Text("Прикрепить"),
-                content=ft.Column([
-                    ft.TextButton("📷 Фото", on_click=lambda e: go("image")),
-                    ft.TextButton("🎬 Видео (до 600 КБ)", on_click=lambda e: go("video")),
-                    ft.TextButton("📎 Файл", on_click=lambda e: go("any")),
-                ], tight=True, horizontal_alignment=ft.CrossAxisAlignment.START)))
-
         def insert_emoji(em):
             msg_input.value = (msg_input.value or "") + em
             safe_update()
@@ -1648,7 +2154,7 @@ def main(page: ft.Page):
         def send_gif(data, name):
             def go():
                 if len(data) > MAX_FILE_BYTES:
-                    show_notify(f"GIF слишком большой (макс {MAX_FILE_BYTES // 1000} КБ)")
+                    show_notify(f"GIF слишком большой (макс {MAX_FILE_BYTES // 1000} КБ)", error=True)
                     return
                 if send_outgoing(peer_nick, "gif", filename=safe_filename(name), data=data):
                     emoji_panel.visible = False
@@ -1662,78 +2168,120 @@ def main(page: ft.Page):
             emoji_panel.visible = not emoji_panel.visible
             safe_update()
 
-        def do_clear():
-            for rel in store.peer_files(peer_nick):
-                cache_remove(rel)
-            store.clear_history(peer_nick)
-            render_chat_room(peer_nick)
-
-        def do_delete():
-            for rel in store.peer_files(peer_nick):
-                cache_remove(rel)
-            c = store.get_contact(peer_nick)
-            if c:
-                cache_remove(c.get("avatar_path"))
-            store.delete_chat(peer_nick)
-            state["key_alerts"].discard(peer_nick)
-            unsubscribe_peer(peer_nick)
-            render_chats_list()
-
         msg_input.on_submit = send_click
         msg_input.on_change = on_typing
 
-        status_lbl = ft.Text("", size=11, color="#8E9BA8")
+        status_lbl = ft.Text("", size=12, color=T["muted"])
         chat_view["status"] = status_lbl
         contact = store.get_contact(peer_nick)
         avatar_box = ft.Container(content=make_avatar_widget(peer_nick, contact["avatar_path"] if contact else None,
                                                              radius=20))
         name_lbl = ft.Text(display_name(peer_nick), weight=ft.FontWeight.BOLD, size=16, max_lines=1,
-                           overflow=ft.TextOverflow.ELLIPSIS)
+                           overflow=ft.TextOverflow.ELLIPSIS, color=T["text"])
         chat_view["avatar_box"], chat_view["name_lbl"] = avatar_box, name_lbl
 
-        header = ft.Container(
-            content=ft.Row([
-                ft.IconButton(icon=ft.Icons.ARROW_BACK, icon_color="white", on_click=lambda e: render_chats_list()),
-                ft.Container(
-                    content=ft.Row([avatar_box, ft.Column([name_lbl, status_lbl], spacing=1, expand=True)],
-                                   spacing=10),
-                    expand=True, on_click=lambda e: open_profile(peer_nick)),  # тап по человеку = профиль
-                ft.IconButton(icon=ft.Icons.LOCK, icon_color="#4CAF50", tooltip="Отпечаток ключа",
-                              on_click=lambda e: show_fingerprints(peer_nick)),
-                ft.IconButton(icon=ft.Icons.DELETE_SWEEP, icon_color="#8E9BA8", tooltip="Очистить историю",
-                              on_click=lambda e: confirm("Очистить историю?", "Все сообщения и вложения этого чата "
-                                                         "будут удалены с устройства.", do_clear)),
-                ft.IconButton(icon=ft.Icons.DELETE, icon_color="#EF5350", tooltip="Удалить чат",
-                              on_click=lambda e: confirm("Удалить чат?", "Чат, вложения и сохранённый ключ "
-                                                         "собеседника будут удалены.", do_delete)),
-            ], spacing=0),
-            bgcolor="#17212B",
-            padding=ft.padding.only(left=5, right=5, top=35, bottom=10),
-        )
+        menu = ft.PopupMenuButton(
+            icon=ft.Icons.MORE_VERT, icon_color=T["muted"], tooltip="Ещё",
+            items=[
+                ft.PopupMenuItem(text="Профиль", icon=ft.Icons.PERSON_OUTLINE,
+                                 on_click=lambda e: open_profile(peer_nick)),
+                ft.PopupMenuItem(text="Проверить ключи", icon=ft.Icons.LOCK_OUTLINE,
+                                 on_click=lambda e: show_fingerprints(peer_nick)),
+                ft.PopupMenuItem(),
+                ft.PopupMenuItem(text="Очистить историю", icon=ft.Icons.CLEANING_SERVICES_OUTLINED,
+                                 on_click=lambda e: ask_clear_history(peer_nick)),
+                ft.PopupMenuItem(text="Удалить чат", icon=ft.Icons.DELETE_OUTLINE,
+                                 on_click=lambda e: ask_delete_chat(peer_nick)),
+            ])
 
-        bottom = ft.Container(
+        header = top_bar([
+            icon_btn(ft.Icons.ARROW_BACK, lambda e: render_chats_list(), "Назад (Esc)", color=T["text"]),
+            ft.Container(
+                content=ft.Row([avatar_box, ft.Column([name_lbl, status_lbl], spacing=0, expand=True,
+                                                      alignment=ft.MainAxisAlignment.CENTER)], spacing=10),
+                expand=True, on_click=lambda e: open_profile(peer_nick), border_radius=12, ink=True,
+                padding=ft.padding.symmetric(horizontal=4, vertical=2)),
+            icon_btn(ft.Icons.LOCK, lambda e: show_fingerprints(peer_nick), "Отпечаток ключа",
+                     color=T["danger"] if peer_nick in state["key_alerts"] else T["online"], size=20),
+            menu,
+        ])
+
+        attach = ft.PopupMenuButton(
+            icon=ft.Icons.ATTACH_FILE_ROUNDED, icon_color=T["muted"], tooltip="Прикрепить",
+            items=[
+                ft.PopupMenuItem(text="Фото", icon=ft.Icons.PHOTO_OUTLINED,
+                                 on_click=lambda e: pick_file(handle_chat_file, "image")),
+                ft.PopupMenuItem(text=f"Видео (до {MAX_FILE_BYTES // 1000} КБ)", icon=ft.Icons.VIDEOCAM_OUTLINED,
+                                 on_click=lambda e: pick_file(handle_chat_file, "video")),
+                ft.PopupMenuItem(text="GIF с устройства", icon=ft.Icons.GIF_BOX_OUTLINED,
+                                 on_click=lambda e: pick_file(handle_chat_file, "gif")),
+                ft.PopupMenuItem(text="Файл", icon=ft.Icons.INSERT_DRIVE_FILE_OUTLINED,
+                                 on_click=lambda e: pick_file(handle_chat_file, "any")),
+            ])
+
+        composer = ft.Container(
             content=ft.Column([
-                ft.Row([
-                    ft.IconButton(icon=ft.Icons.ATTACH_FILE, icon_color="#8E9BA8", on_click=attach_click),
-                    ft.IconButton(icon=ft.Icons.EMOJI_EMOTIONS_OUTLINED, icon_color="#8E9BA8",
-                                  tooltip="Эмодзи и GIF", on_click=toggle_panel),
-                    msg_input,
-                    ft.IconButton(icon=ft.Icons.SEND_ROUNDED, icon_color="#5288C1", on_click=send_click),
-                ]),
                 emoji_panel,
-            ], spacing=0, tight=True),
-            bgcolor="#17212B", padding=6,
+                ft.Row([
+                    ft.Container(
+                        content=ft.Row([
+                            icon_btn(ft.Icons.EMOJI_EMOTIONS_OUTLINED, toggle_panel, "Эмодзи и GIF"),
+                            msg_input,
+                            attach,
+                        ], spacing=0, vertical_alignment=ft.CrossAxisAlignment.END),
+                        bgcolor=T["input"], border_radius=26, expand=True, padding=ft.padding.symmetric(horizontal=2)),
+                    ft.Container(content=ft.Icon(ft.Icons.SEND_ROUNDED, color="white", size=22), width=48, height=48,
+                                 border_radius=24, bgcolor=T["accent"], alignment=ft.alignment.center,
+                                 on_click=send_click, tooltip="Отправить (Enter). Новая строка — Shift+Enter",
+                                 ink=True),
+                ], spacing=8, vertical_alignment=ft.CrossAxisAlignment.END),
+            ], spacing=8, tight=True),
+            bgcolor=T["panel"], padding=ft.padding.only(left=8, right=8, top=8, bottom=14 if is_mobile else 8),
         )
 
         parts = [header]
         if peer_nick in state["key_alerts"]:
             parts.append(ft.Container(
-                content=ft.Text("⚠ Ключ собеседника изменился — нажми 🔒 и сверь отпечаток", size=12, color="white"),
-                bgcolor="#B71C1C", padding=8))
-        parts += [chat_list, bottom]
-        page.add(*parts)
+                content=ft.Row([ft.Icon(ft.Icons.WARNING_AMBER_ROUNDED, color="white", size=18),
+                                ft.Text("Ключ собеседника изменился — нажми 🔒 и сверь отпечаток", size=12,
+                                        color="white", expand=True)], spacing=8),
+                bgcolor="#B71C1C", padding=ft.padding.symmetric(horizontal=12, vertical=8)))
+        parts += [wallpaper_wrap(chat_list), composer]
+        page.add(ft.Column(parts, spacing=0, expand=True))
         refresh_chat_status()
         page.run_thread(mark_chat_read, peer_nick)
+
+    def do_clear_history(peer):
+        for rel in store.peer_files(peer):
+            cache_remove(rel)
+        store.clear_history(peer)
+
+    def do_delete_chat(peer):
+        for rel in store.peer_files(peer):
+            cache_remove(rel)
+        c = store.get_contact(peer)
+        if c:
+            cache_remove(c.get("avatar_path"))
+        store.delete_chat(peer)
+        state["key_alerts"].discard(peer)
+        unsubscribe_peer(peer)
+
+    def ask_clear_history(peer):
+        def go():
+            do_clear_history(peer)
+            if state["screen"] == "chat" and state["active_peer"] == peer:
+                render_chat_room(peer)
+            elif state["screen"] == "profile":
+                show_notify("История очищена")
+        confirm("Очистить историю?", "Все сообщения и вложения этого чата будут удалены с устройства.", go,
+                yes_text="Очистить")
+
+    def ask_delete_chat(peer):
+        def go():
+            do_delete_chat(peer)
+            render_chats_list()
+        confirm("Удалить чат?", f"Чат с {display_name(peer)}, вложения и сохранённый ключ собеседника будут "
+                                "удалены с этого устройства.", go, yes_text="Удалить")
 
     # ------------------------------------------------------------ истории
 
@@ -1750,13 +2298,13 @@ def main(page: ft.Page):
                 if kind == "image":
                     data = compress_story_image(path)
                     if not data:
-                        show_notify("Не удалось обработать фото")
+                        show_notify("Не удалось обработать фото", error=True)
                         return False
                 else:
                     with open(path, "rb") as f:
                         data = f.read()
                     if len(data) > STORY_MEDIA_MAX:
-                        show_notify(f"Видео слишком большое (макс {STORY_MEDIA_MAX // 1000} КБ)")
+                        show_notify(f"Видео слишком большое (макс {STORY_MEDIA_MAX // 1000} КБ)", error=True)
                         return False
                     story["ext"] = safe_ext(name, ".mp4").lstrip(".")
                 story["color"] = ""
@@ -1765,21 +2313,22 @@ def main(page: ft.Page):
                 payload = pack_frame(story, data)
         except Exception:
             traceback.print_exc()
-            show_notify("Не удалось подготовить историю")
+            show_notify("Не удалось подготовить историю", error=True)
             return False
         if publish_raw(t_story(me()), payload, retain=True) is None:
-            show_notify("Нет соединения — история не опубликована")
+            show_notify("Нет соединения — история не опубликована", error=True)
             return False
-        handle_story(me(), payload)  # сохраняем у себя той же проверенной дорожкой, что и чужие
+        handle_story(me(), payload)
         return True
 
-    def open_create_story(e):
-        story_input = ft.TextField(label="Текст или подпись…", max_length=120, border_radius=12)
+    def open_create_story(e=None):
+        story_input = text_field(label="Текст или подпись…", max_length=120, multiline=True, max_lines=3)
         selected = {"val": STORY_COLORS[0], "kind": "text", "path": None, "name": None}
         swatches = []
-        media_lbl = ft.Text("", size=12, color="#64B5F6")
+        media_lbl = ft.Text("", size=12, color=T["link"], expand=True, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS)
+        clear_btn = ft.TextButton("Убрать", visible=False)
         ring = ft.ProgressRing(width=18, height=18, stroke_width=2, visible=False)
-        publish_btn = ft.ElevatedButton("Опубликовать", bgcolor="#2B5278", color="white")
+        publish_btn = ft.ElevatedButton("Опубликовать", bgcolor=T["accent"], color="white")
 
         def pick_color(col):
             selected["val"] = col
@@ -1788,26 +2337,29 @@ def main(page: ft.Page):
             safe_update()
 
         def choose(kind):
-            def got(path, name):  # фоновый поток
+            def got(path, name):
                 ext = os.path.splitext(name)[1].lower()
                 if kind == "image" and ext not in IMAGE_EXTS + (".gif",):
-                    show_notify("Выбери фотографию")
+                    show_notify("Выбери фотографию", error=True)
                     return
                 if kind == "video":
                     if ext not in VIDEO_EXTS:
-                        show_notify("Выбери видеофайл")
+                        show_notify("Выбери видеофайл", error=True)
                         return
                     if os.path.getsize(path) > STORY_MEDIA_MAX:
-                        show_notify(f"Видео слишком большое (макс {STORY_MEDIA_MAX // 1000} КБ — лимит MQTT-брокера)")
+                        show_notify(f"Видео слишком большое (макс {STORY_MEDIA_MAX // 1000} КБ — лимит MQTT-брокера)",
+                                    error=True)
                         return
                 selected.update(kind=kind, path=path, name=name)
                 media_lbl.value = ("📷 " if kind == "image" else "🎬 ") + name
+                clear_btn.visible = True
                 safe_update()
             pick_file(got, kind)
 
         def clear_media(e):
             selected.update(kind="text", path=None, name=None)
             media_lbl.value = ""
+            clear_btn.visible = False
             safe_update()
 
         def do_publish():
@@ -1822,6 +2374,7 @@ def main(page: ft.Page):
 
         def publish_click(e):
             if selected["kind"] == "text" and not (story_input.value or "").strip():
+                show_notify("Напиши текст или выбери фото/видео", error=True)
                 return
             ring.visible = True
             publish_btn.disabled = True
@@ -1829,73 +2382,95 @@ def main(page: ft.Page):
             page.run_thread(do_publish)
 
         publish_btn.on_click = publish_click
+        clear_btn.on_click = clear_media
         for c in STORY_COLORS:
-            swatches.append(ft.Container(width=28, height=28, bgcolor=c, border_radius=14,
+            swatches.append(ft.Container(width=30, height=30, bgcolor=c, border_radius=15,
                                          on_click=lambda e, col=c: pick_color(col)))
         swatches[0].border = ft.border.all(3, "white")
 
         open_dialog(ft.AlertDialog(
-            title=ft.Text("Новая история"),
+            title=ft.Text("Новая история", weight=ft.FontWeight.BOLD),
             content=ft.Column([
                 story_input,
-                ft.Row([ft.OutlinedButton("Фото", icon=ft.Icons.PHOTO, on_click=lambda e: choose("image")),
-                        ft.OutlinedButton("Видео", icon=ft.Icons.VIDEOCAM, on_click=lambda e: choose("video"))],
-                       spacing=8),
-                ft.Row([media_lbl, ft.TextButton("Убрать", on_click=clear_media)], spacing=4),
-                ft.Text("Цвет карточки (для текстовой истории):", size=12), ft.Row(swatches),
-                ft.Text("Истории не шифруются и видны всем, у кого есть твой контакт.", size=11, color="#8E9BA8"),
-            ], tight=True, width=300),
+                ft.Row([ft.OutlinedButton("Фото", icon=ft.Icons.PHOTO_OUTLINED, on_click=lambda e: choose("image")),
+                        ft.OutlinedButton("Видео", icon=ft.Icons.VIDEOCAM_OUTLINED,
+                                          on_click=lambda e: choose("video"))], spacing=8),
+                ft.Row([media_lbl, clear_btn], spacing=4),
+                ft.Text("Цвет карточки (для текстовой истории):", size=12, color=T["muted"]),
+                ft.Row(swatches, spacing=8),
+                ft.Text("Истории не шифруются, видны всем, у кого есть твой контакт, и живут 24 часа.", size=11,
+                        color=T["muted"]),
+            ], tight=True, width=320, spacing=10),
             actions=[ft.TextButton("Отмена", on_click=lambda e: close_dialog()), ring, publish_btn]))
 
     def view_story(s):
+        """История — полноэкранным слоем (раньше — диалог, а «Удалить» открывало диалог поверх диалога)."""
         kind = s.get("kind") or "text"
         author = s["author"]
-        W, H = 320, 400
+        W = min(int((page.width or 420) - 32), 460)
+        H = min(int((page.height or 750) - TOP_PAD - 150), 760)
         if kind == "image":
-            b64 = file_b64(s.get("media_path")) if s.get("media_path") else None
-            media = (b64_image(b64, width=W, height=H, fit=ft.ImageFit.CONTAIN) if b64
-                     else ft.Text("[файл удалён]", color="white70"))
-            body = ft.Container(content=media, width=W, height=H, bgcolor="black", border_radius=16,
-                                alignment=ft.alignment.center)
+            img = file_image(s.get("media_path"), width=W, height=H, fit=ft.ImageFit.CONTAIN)
+            body = ft.Container(content=img or ft.Text("[файл удалён]", color="white70"), width=W, height=H,
+                                border_radius=18, alignment=ft.alignment.center,
+                                clip_behavior=ft.ClipBehavior.ANTI_ALIAS)
         elif kind == "video":
-            w = video_widget(s.get("media_path"), W, H)
-            body = ft.Container(
-                content=w or ft.Text("Встроенный плеер недоступен (нет пакета flet-video)", color="white70",
-                                     text_align=ft.TextAlign.CENTER),
-                width=W, height=H, bgcolor="black", border_radius=16, alignment=ft.alignment.center)
+            w = video_widget(s.get("media_path"), W, H) if not is_desktop else None
+            if w is None:
+                w = ft.Column([
+                    ft.Icon(ft.Icons.PLAY_CIRCLE_FILL, size=72, color="white"),
+                    ft.Text("Нажми, чтобы открыть видео" if is_desktop else "Встроенный плеер недоступен",
+                            color="white70"),
+                ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, alignment=ft.MainAxisAlignment.CENTER)
+            body = ft.Container(content=w, width=W, height=H, bgcolor="#111111", border_radius=18,
+                                alignment=ft.alignment.center,
+                                on_click=(lambda e: open_file_external(s.get("media_path"))) if is_desktop else None)
         else:
+            col = s.get("color") or "#2B5278"
             body = ft.Container(
-                content=ft.Text(s["text"], size=22, weight=ft.FontWeight.BOLD, color="white",
-                                text_align=ft.TextAlign.CENTER),
-                bgcolor=s.get("color") or "#2B5278", padding=25, border_radius=20, width=W, height=H,
-                alignment=ft.alignment.center)
-
-        head = ft.Row([
-            make_avatar_widget(author, avatar_path_of(author), radius=16),
-            ft.Column([ft.Text(display_name(author), size=14, weight=ft.FontWeight.BOLD),
-                       ft.Text(s.get("time") or "", size=11, color="#8E9BA8")], spacing=0),
-        ], spacing=10)
-        parts = [head, body]
-        if kind != "text" and s.get("text"):
-            parts.append(ft.Text(s["text"], size=15, selectable=True, width=W))
+                content=ft.Text(s["text"], size=26, weight=ft.FontWeight.BOLD, color="white",
+                                text_align=ft.TextAlign.CENTER, selectable=True),
+                gradient=ft.LinearGradient(begin=ft.alignment.top_left, end=ft.alignment.bottom_right,
+                                           colors=[col, ft.Colors.with_opacity(0.75, col)]),
+                padding=28, border_radius=18, width=W, height=H, alignment=ft.alignment.center)
 
         def delete_mine():
             def go():
                 publish_raw(t_story(me()), b"", retain=True)  # пустой retained стирает историю у всех
                 handle_story(me(), b"")
+            close_layer()
             page.run_thread(go)
 
-        def ask_delete_story(e):
-            close_dialog()
-            confirm("Удалить историю?", "Она пропадёт и у других пользователей.", delete_mine)
-
-        actions = []
+        buttons = []
         if author == me():
-            actions.append(ft.TextButton("Удалить", on_click=ask_delete_story))
-        actions.append(ft.TextButton("Закрыть", on_click=lambda e: close_dialog()))
-        open_dialog(ft.AlertDialog(content=ft.Column(parts, tight=True, spacing=10), actions=actions))
+            buttons.append(layer_button(ft.Icons.DELETE_OUTLINE, lambda e: confirm(
+                "Удалить историю?", "Она пропадёт и у других пользователей.", delete_mine, yes_text="Удалить"),
+                "Удалить"))
+        buttons.append(layer_button(ft.Icons.CLOSE, lambda e: close_layer(), "Закрыть (Esc)"))
+        head = ft.Row([
+            make_avatar_widget(author, avatar_path_of(author), radius=18),
+            ft.Column([ft.Text(display_name(author), size=15, weight=ft.FontWeight.BOLD, color="white"),
+                       ft.Text(s.get("time") or "", size=11, color="white60")], spacing=0, expand=True),
+            *buttons,
+        ], spacing=10)
+        col_parts = [body]
+        if kind != "text" and s.get("text"):
+            col_parts.append(ft.Text(s["text"], size=15, selectable=True, width=W, color="white",
+                                     text_align=ft.TextAlign.CENTER))
+        show_layer(ft.Stack([
+            ft.Container(content=ft.Column(col_parts, horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                                           alignment=ft.MainAxisAlignment.CENTER, spacing=12,
+                                           scroll=ft.ScrollMode.AUTO),
+                         left=0, top=0, right=0, bottom=0, alignment=ft.alignment.center,
+                         padding=ft.padding.only(top=TOP_PAD + 60, bottom=20)),
+            ft.Container(content=head, left=0, right=0, top=0,
+                         padding=ft.padding.only(left=16, right=10, top=TOP_PAD, bottom=8)),
+        ]))
 
     # ------------------------------------------------------------ эмодзи и GIF
+
+    def giphy_key():
+        return clean_giphy_key(store.kv_get("giphy_key") or "") or clean_giphy_key(GIPHY_API_KEY)
 
     def build_emoji_panel(on_emoji, on_gif):
         """Панель как в Telegram: вкладки «Эмодзи» и «GIF» (мои GIF + поиск GIPHY, если задан ключ)."""
@@ -1903,42 +2478,55 @@ def main(page: ft.Page):
 
         # ---- эмодзи
         grid = ft.GridView(expand=True, max_extent=46, child_aspect_ratio=1, spacing=2, run_spacing=2)
-        cat_row = ft.Row(scroll=ft.ScrollMode.AUTO, spacing=0)
+        cat_row = ft.Row(scroll=ft.ScrollMode.AUTO, spacing=2)
 
         def fill_cat(i):
             grid.controls = [ft.Container(content=ft.Text(em, size=26), alignment=ft.alignment.center,
-                                          on_click=lambda e, em=em: on_emoji(em))
+                                          border_radius=8, ink=True, on_click=lambda e, em=em: on_emoji(em))
                              for em in EMOJI_CATS[i][1]]
             for j, b in enumerate(cat_row.controls):
-                b.bgcolor = "#2B5278" if j == i else None
+                b.bgcolor = ft.Colors.with_opacity(0.25, T["accent"]) if j == i else None
 
         def show_cat(i):
             fill_cat(i)
             safe_update()
 
         for i, (icon, _) in enumerate(EMOJI_CATS):
-            cat_row.controls.append(ft.Container(content=ft.Text(icon, size=22), border_radius=8,
+            cat_row.controls.append(ft.Container(content=ft.Text(icon, size=20), border_radius=10,
                                                  padding=ft.padding.symmetric(horizontal=10, vertical=4),
                                                  on_click=lambda e, i=i: show_cat(i)))
         fill_cat(0)
         emoji_view = ft.Column([cat_row, grid], spacing=4, expand=True)
 
         # ---- GIF
-        gif_grid = ft.GridView(expand=True, max_extent=110, child_aspect_ratio=1, spacing=4, run_spacing=4)
-        gif_status = ft.Text("", size=12, color="#8E9BA8")
-        gif_search = ft.TextField(hint_text="Поиск GIF…", expand=True, height=40, border_radius=20, text_size=13,
-                                  content_padding=ft.padding.symmetric(horizontal=12, vertical=0),
-                                  bgcolor="#0E1621", border_color="transparent", visible=bool(GIPHY_API_KEY))
+        gif_grid = ft.GridView(expand=True, max_extent=120, child_aspect_ratio=1, spacing=4, run_spacing=4)
+        gif_status = ft.Text("", size=12, color=T["muted"])
+        gif_search = ft.TextField(hint_text="Поиск GIF в GIPHY…", expand=True, height=40, border_radius=20,
+                                  text_size=13, content_padding=ft.padding.symmetric(horizontal=14, vertical=0),
+                                  bgcolor=T["input"], filled=True, border_color="transparent", color=T["text"],
+                                  prefix_icon=ft.Icons.SEARCH)
+        no_key_box = ft.Container(
+            content=ft.Row([
+                ft.Icon(ft.Icons.INFO_OUTLINE, color=T["muted"], size=18),
+                ft.Text("Поиск GIF выключен: нет ключа GIPHY. Его можно вставить в Настройки → GIF.", size=12,
+                        color=T["muted"], expand=True),
+                ft.TextButton("Настроить", on_click=lambda e: render_settings_screen()),
+            ], spacing=6),
+            bgcolor=T["input"], border_radius=12, padding=ft.padding.symmetric(horizontal=10, vertical=2))
+        search_row = ft.Row([gif_search], spacing=4)
+        tab_btns = {}
+        gif_mode = {"v": "saved"}
 
         def tile(content, **kw):
-            return ft.Container(content=content, border_radius=8, clip_behavior=ft.ClipBehavior.ANTI_ALIAS, **kw)
+            return ft.Container(content=content, border_radius=10, clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
+                                bgcolor=T["input"], ink=True, **kw)
 
         def send_saved(rel):
             try:
                 with open(abs_path(rel), "rb") as f:
                     data = f.read()
             except Exception:
-                show_notify("GIF не найден")
+                show_notify("GIF не найден", error=True)
                 return
             on_gif(data, os.path.basename(rel))
 
@@ -1948,60 +2536,90 @@ def main(page: ft.Page):
             load_saved()
             safe_update()
 
+        def set_mode(m):
+            gif_mode["v"] = m
+            for k, b in tab_btns.items():
+                b.bgcolor = ft.Colors.with_opacity(0.25, T["accent"]) if k == m else None
+
         def load_saved():
-            items = []
-            for rel in store.gifs()[:30]:
-                b64 = file_b64(rel)
-                if not b64:
+            set_mode("saved")
+            items = [tile(ft.Column([ft.Icon(ft.Icons.ADD_PHOTO_ALTERNATE_OUTLINED, color=T["muted"]),
+                                     ft.Text("Добавить", size=11, color=T["muted"])],
+                                    horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                                    alignment=ft.MainAxisAlignment.CENTER, spacing=2),
+                          on_click=add_gif_click, tooltip="Добавить GIF с устройства")]
+            for rel in store.gifs()[:60]:
+                img = file_image(rel, width=120, height=120, fit=ft.ImageFit.COVER)
+                if not img:
                     continue
                 items.append(tile(
-                    b64_image(b64, width=110, height=110, fit=ft.ImageFit.COVER),
+                    img, tooltip="Нажми — отправить, долгое нажатие — убрать",
                     on_click=lambda e, r=rel: send_saved(r),
                     on_long_press=lambda e, r=rel: confirm("Убрать GIF?", "GIF исчезнет из «Мои GIF».",
-                                                          lambda: remove_saved(r))))
+                                                          lambda: remove_saved(r), yes_text="Убрать")))
             gif_grid.controls = items
-            gif_status.value = "" if items else "Пока пусто: нажми ＋ или сохрани GIF из чата (тап по GIF → «В Мои GIF»)."
+            gif_status.value = "" if len(items) > 1 else "Сохраняй GIF из чата (открой GIF → 🔖) или добавь с устройства."
 
         def add_gif_click(e):
-            def handle(path, name):  # фоновый поток
-                if not name.lower().endswith(".gif"):
-                    show_notify("Выбери файл .gif")
-                    return
+            def handle(path, name):
                 try:
                     if os.path.getsize(path) > MAX_FILE_BYTES:
-                        show_notify(f"GIF слишком большой (макс {MAX_FILE_BYTES // 1000} КБ)")
+                        show_notify(f"GIF слишком большой (макс {MAX_FILE_BYTES // 1000} КБ)", error=True)
                         return
                     with open(path, "rb") as f:
                         data = f.read()
                 except Exception:
-                    show_notify("Не удалось прочитать файл")
+                    show_notify("Не удалось прочитать файл", error=True)
+                    return
+                if not data.startswith(b"GIF8"):
+                    show_notify("Это не GIF-файл", error=True)
                     return
                 rel = cache_write(f"gif_{hashlib.sha1(data).hexdigest()[:12]}.gif", data)
                 store.add_gif(rel)
                 load_saved()
                 safe_update()
-            pick_file(handle, "image")
+            pick_file(handle, "gif")
 
         def send_remote(url):
             def go():
+                gif_status.value = "Отправляем GIF…"
+                safe_update()
                 data = giphy_download(url)
+                gif_status.value = ""
+                safe_update()
                 if not data:
-                    show_notify("Не удалось скачать GIF")
+                    show_notify("Не удалось скачать GIF", error=True)
                     return
                 on_gif(data, "giphy.gif")
             page.run_thread(go)
 
-        def do_search(q):  # фоновый поток
+        search_seq = {"n": 0}
+
+        def do_search(q):
+            search_seq["n"] += 1
+            my_n = search_seq["n"]
+            set_mode("trend" if not q else "search")
             gif_status.value = "Ищем…"
+            gif_grid.controls = []
             safe_update()
             try:
-                results = giphy_search(q)
+                results = giphy_search(q, giphy_key())
+            except GiphyError as ex:
+                if my_n == search_seq["n"]:
+                    gif_status.value = str(ex)
+                    safe_update()
+                return
             except Exception:
                 traceback.print_exc()
-                gif_status.value = "Не удалось загрузить GIF (проверь интернет и ключ GIPHY)"
-                safe_update()
+                if my_n == search_seq["n"]:
+                    gif_status.value = "Не удалось загрузить GIF"
+                    safe_update()
                 return
-            gif_grid.controls = [tile(ft.Image(src=r["preview"], width=110, height=110, fit=ft.ImageFit.COVER),
+            if my_n != search_seq["n"]:
+                return  # пока ждали ответ, пользователь начал другой поиск
+            gif_grid.controls = [tile(ft.Image(src=r["preview"], width=120, height=120, fit=ft.ImageFit.COVER,
+                                               gapless_playback=True,
+                                               error_content=ft.Icon(ft.Icons.GIF, color=T["muted"])),
                                       on_click=lambda e, u=r["url"]: send_remote(u)) for r in results]
             gif_status.value = "" if results else "Ничего не найдено"
             safe_update()
@@ -2017,103 +2635,209 @@ def main(page: ft.Page):
             load_saved()
             safe_update()
 
+        def chip(label, key, on_click):
+            b = ft.Container(content=ft.Text(label, size=12, color=T["text"]), border_radius=14,
+                             padding=ft.padding.symmetric(horizontal=12, vertical=6), on_click=on_click)
+            tab_btns[key] = b
+            return b
+
         gif_search.on_submit = search_click
-        has_key = bool(GIPHY_API_KEY)
         gif_view = ft.Column([
-            ft.Row([gif_search,
-                    ft.IconButton(icon=ft.Icons.SEARCH, icon_color="#8E9BA8", on_click=search_click, visible=has_key),
-                    ft.IconButton(icon=ft.Icons.ADD, icon_color="#8E9BA8", tooltip="Добавить GIF с устройства",
-                                  on_click=add_gif_click)], spacing=0),
-            ft.Row([ft.TextButton("Мои GIF", on_click=saved_click),
-                    ft.TextButton("В тренде", on_click=trending_click, visible=has_key)], spacing=0),
-            ft.Text("" if has_key else "Поиск GIF не подключён: вставь бесплатный ключ GIPHY в GIPHY_API_KEY "
-                                       "(начало main.py). Пока работают «Мои GIF».", size=11, color="#8E9BA8",
-                    visible=not has_key),
+            no_key_box,
+            search_row,
+            ft.Row([chip("Мои GIF", "saved", saved_click), chip("🔥 В тренде", "trend", trending_click)], spacing=4),
             gif_status,
             gif_grid,
-        ], spacing=2, expand=True)
+        ], spacing=6, expand=True)
+
+        tabs = {}
 
         def show_tab(name):
             body.content = emoji_view if name == "emoji" else gif_view
+            for k, b in tabs.items():
+                b.bgcolor = T["accent"] if k == name else None
+                b.content.color = "white" if k == name else T["muted"]
             if name == "gif":
+                has_key = bool(giphy_key())  # ключ читаем каждый раз: его могли только что ввести в настройках
+                no_key_box.visible = not has_key
+                search_row.visible = has_key
+                tab_btns["trend"].visible = has_key
                 load_saved()
             safe_update()
 
+        for key, label in (("emoji", "😊 Эмодзи"), ("gif", "GIF")):
+            tabs[key] = ft.Container(content=ft.Text(label, size=13, weight=ft.FontWeight.W_500),
+                                     border_radius=16, padding=ft.padding.symmetric(horizontal=14, vertical=6),
+                                     on_click=lambda e, k=key: show_tab(k))
+        tabs["emoji"].bgcolor = T["accent"]
+        tabs["emoji"].content.color = "white"
+        tabs["gif"].content.color = T["muted"]
         body.content = emoji_view
         return ft.Container(
-            content=ft.Column([
-                ft.Row([ft.TextButton("😊 Эмодзи", on_click=lambda e: show_tab("emoji")),
-                        ft.TextButton("GIF", on_click=lambda e: show_tab("gif"))], spacing=0),
-                body,
-            ], spacing=0, expand=True),
-            height=300, bgcolor="#131C26", padding=6, border_radius=12)
+            content=ft.Column([ft.Row([tabs["emoji"], tabs["gif"]], spacing=4), body], spacing=6, expand=True),
+            height=320, bgcolor=T["card"], padding=8, border_radius=16)
 
-    # ------------------------------------------------------------ профиль человека
+    # ------------------------------------------------------------ профиль человека (отдельный экран)
 
     def open_profile(nick):
-        is_self = (nick == me())
-        if not is_self and not store.get_contact(nick):
-            show_notify("Профиль недоступен")
+        if nick != me() and not store.get_contact(nick):
+            show_notify("Профиль недоступен", error=True)
             return
-        avatar_box = ft.Container(content=make_avatar_widget(nick, avatar_path_of(nick), radius=60))
-        name_t = ft.Text(display_name(nick), size=22, weight=ft.FontWeight.BOLD, text_align=ft.TextAlign.CENTER)
-        status_t = ft.Text("это ты" if is_self else ("в сети" if state["peer_online"].get(nick) else "не в сети"),
-                           size=13, color="#4CAF50" if (is_self or state["peer_online"].get(nick)) else "#8E9BA8")
+        back = ("chat", state["active_peer"]) if state["screen"] == "chat" and state["active_peer"] else ("chats", None)
+        if state["screen"] == "profile":
+            back = state["profile_back"] or ("chats", None)
+        state["profile_back"] = back
+        render_profile(nick)
+
+    def profile_go_back():
+        kind, peer = state.get("profile_back") or ("chats", None)
+        if kind == "chat" and peer and (peer in store.chat_peers()):
+            render_chat_room(peer)
+        else:
+            render_chats_list()
+
+    @locked
+    def render_profile(nick):
+        close_layer(update=False)
+        state["screen"] = "profile"
+        state["profile_nick"] = nick
+        state["active_peer"] = None
+        chat_view["list"] = None
+        page.clean()
+        page.floating_action_button = None
+        is_self = (nick == me())
+        online = state["peer_online"].get(nick)
+
+        avatar_box = ft.Container(content=make_avatar_widget(nick, avatar_path_of(nick), radius=64),
+                                  border=ft.border.all(4, T["panel"]), border_radius=72,
+                                  shadow=ft.BoxShadow(blur_radius=18, color=ft.Colors.with_opacity(0.35, "black")))
+        name_t = ft.Text(display_name(nick), size=24, weight=ft.FontWeight.BOLD, text_align=ft.TextAlign.CENTER,
+                         color=T["text"])
 
         def open_avatar(e):
             p = avatar_path_of(nick)
-            if p:
-                close_dialog()
-                open_image(p, fname=f"{nick}.jpg")
+            if p and os.path.exists(abs_path(p)):
+                open_image(p, fname=f"{nick}.jpg", title=display_name(nick), subtitle=f"@{nick}")
+            else:
+                show_notify("У пользователя нет фото")
 
-        def copy_nick(e):
+        def copy_nick(e=None):
             try:
                 page.set_clipboard(f"@{nick}")
-                show_notify("Скопировано")
+                show_notify("@user скопирован")
             except Exception:
                 pass
 
         def write_click(e):
-            close_dialog()
             store.ensure_chat(nick)
             subscribe_peer(nick)
             render_chat_room(nick)
 
-        def keys_click(e):
-            close_dialog()
-            show_fingerprints(nick)
-
-        def refresh():  # свежий профиль прямо из реестра — аватар и ник обновятся на открытом экране
+        def refresh():  # свежий профиль прямо из реестра
             res = fetch_profiles([nick])
             if res == "ERROR":
                 return
             p = res.get(nick)
-            if p and p.get("_valid"):
+            if p and p.get("_valid") and state["screen"] == "profile" and state["profile_nick"] == nick:
                 pin_contact(p)
-                avatar_box.content = make_avatar_widget(nick, avatar_path_of(nick), radius=60)
+                avatar_box.content = make_avatar_widget(nick, avatar_path_of(nick), radius=64)
                 name_t.value = display_name(nick)
                 safe_update()
-                update_peer_ui(nick)
 
         if not is_self:
             page.run_thread(refresh)
 
+        if is_self:
+            status_text, status_color = "это ты", T["online"]
+        elif online:
+            status_text, status_color = "в сети", T["online"]
+        else:
+            status_text, status_color = "не в сети", T["muted"]
+
+        def action(icon, label, on_click, color=None):
+            return ft.Container(
+                content=ft.Column([ft.Icon(icon, color=color or T["accent"], size=24),
+                                   ft.Text(label, size=12, color=T["text"], text_align=ft.TextAlign.CENTER)],
+                                  horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=4, tight=True),
+                bgcolor=T["card"], border_radius=16, padding=ft.padding.symmetric(vertical=12, horizontal=6),
+                expand=True, on_click=on_click, ink=True)
+
         actions = []
+        if is_self:
+            actions += [action(ft.Icons.EDIT_OUTLINED, "Изменить", lambda e: render_settings_screen()),
+                        action(ft.Icons.PALETTE_OUTLINED, "Оформление", lambda e: render_appearance_screen()),
+                        action(ft.Icons.CONTENT_COPY, "Копировать", copy_nick)]
+        else:
+            actions += [action(ft.Icons.CHAT_BUBBLE_OUTLINE, "Написать", write_click),
+                        action(ft.Icons.LOCK_OUTLINE, "Ключи", lambda e: show_fingerprints(nick),
+                               color=T["danger"] if nick in state["key_alerts"] else None),
+                        action(ft.Icons.CONTENT_COPY, "Копировать", copy_nick)]
+
+        def info_row(icon, title, value, on_click=None, mono=False):
+            return ft.Container(
+                content=ft.Row([
+                    ft.Icon(icon, color=T["muted"], size=20),
+                    ft.Column([ft.Text(value, size=14, color=T["text"], selectable=True,
+                                       font_family="monospace" if mono else None),
+                               ft.Text(title, size=11, color=T["muted"])], spacing=1, expand=True),
+                ], spacing=14),
+                padding=ft.padding.symmetric(horizontal=16, vertical=10), on_click=on_click)
+
+        ident_src = state["identity"] if is_self else store.get_contact(nick)
+        info = [info_row(ft.Icons.ALTERNATE_EMAIL, "имя пользователя — нажми, чтобы скопировать", f"@{nick}",
+                         on_click=copy_nick)]
+        if ident_src:
+            fp = fingerprint(ident_src["enc_pub"], ident_src["sign_pub"])
+            info.append(info_row(ft.Icons.FINGERPRINT, "отпечаток ключа шифрования", fp, mono=True))
         if not is_self:
-            actions.append(ft.TextButton("Ключ", icon=ft.Icons.LOCK, on_click=keys_click))
-            if state["active_peer"] != nick:
-                actions.append(ft.TextButton("Написать", icon=ft.Icons.CHAT, on_click=write_click))
-        actions.append(ft.TextButton("Закрыть", on_click=lambda e: close_dialog()))
-        open_dialog(ft.AlertDialog(
+            n_msgs = (store.one("SELECT COUNT(*) AS n FROM messages WHERE peer=?", (nick,)) or {}).get("n", 0)
+            info.append(info_row(ft.Icons.FORUM_OUTLINED, "сообщений на этом устройстве", str(n_msgs)))
+
+        cards = [ft.Container(content=ft.Column(info, spacing=0), bgcolor=T["card"], border_radius=16,
+                              padding=ft.padding.symmetric(vertical=4))]
+        if not is_self and nick in store.chat_peers():
+            cards.append(ft.Container(content=ft.Column([
+                ft.ListTile(leading=ft.Icon(ft.Icons.CLEANING_SERVICES_OUTLINED, color=T["muted"]),
+                            title=ft.Text("Очистить историю", color=T["text"]),
+                            on_click=lambda e: ask_clear_history(nick)),
+                ft.ListTile(leading=ft.Icon(ft.Icons.DELETE_OUTLINE, color=T["danger"]),
+                            title=ft.Text("Удалить чат", color=T["danger"]),
+                            on_click=lambda e: ask_delete_chat(nick)),
+            ], spacing=0), bgcolor=T["card"], border_radius=16))
+
+        acc = T["accent"]
+        hero = ft.Container(
             content=ft.Column([
-                ft.Container(content=avatar_box, on_click=open_avatar),
+                ft.Container(content=avatar_box, on_click=open_avatar, border_radius=72,
+                             tooltip="Открыть фото"),
                 name_t,
-                ft.Row([ft.Text(f"@{nick}", size=15, color="#64B5F6", selectable=True),
-                        ft.IconButton(icon=ft.Icons.CONTENT_COPY, icon_size=16, tooltip="Скопировать @user",
-                                      on_click=copy_nick)], alignment=ft.MainAxisAlignment.CENTER, spacing=0),
-                status_t,
-            ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, tight=True, spacing=6, width=280),
-            actions=actions))
+                ft.Container(content=ft.Text(status_text, size=12, color=status_color),
+                             bgcolor=ft.Colors.with_opacity(0.15, status_color), border_radius=12,
+                             padding=ft.padding.symmetric(horizontal=10, vertical=3)),
+            ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=8),
+            padding=ft.padding.only(top=8, bottom=18),
+        )
+
+        header = ft.Container(
+            content=ft.Row([
+                icon_btn(ft.Icons.ARROW_BACK, lambda e: profile_go_back(), "Назад (Esc)", color="white"),
+                ft.Text("Мой профиль" if is_self else "Профиль", size=18, weight=ft.FontWeight.BOLD, color="white",
+                        expand=True),
+            ]),
+            padding=ft.padding.only(left=6, right=8, top=TOP_PAD, bottom=4),
+        )
+        top = ft.Container(
+            content=ft.Column([header, hero], spacing=0),
+            gradient=ft.LinearGradient(begin=ft.alignment.top_left, end=ft.alignment.bottom_right,
+                                       colors=[acc, ft.Colors.with_opacity(0.55, acc), T["bg"]]),
+        )
+        body = ft.Column([
+            top,
+            ft.Container(content=ft.Column([ft.Row(actions, spacing=10), *cards], spacing=12),
+                         padding=ft.padding.symmetric(horizontal=16, vertical=4)),
+            ft.Container(height=20),
+        ], spacing=0, scroll=ft.ScrollMode.AUTO, expand=True, horizontal_alignment=ft.CrossAxisAlignment.STRETCH)
+        page.add(ft.Container(content=body, expand=True, bgcolor=T["bg"]))
 
     # ------------------------------------------------------------ реестр / профиль
 
@@ -2137,9 +2861,9 @@ def main(page: ft.Page):
 
     def open_terms():
         open_dialog(ft.AlertDialog(
-            title=ft.Text("Пользовательское соглашение"),
+            title=ft.Text("Пользовательское соглашение", weight=ft.FontWeight.BOLD),
             content=ft.Container(content=ft.Column([ft.Text(TERMS_TEXT, size=13, selectable=True)],
-                                                   scroll=ft.ScrollMode.AUTO), width=320, height=420),
+                                                   scroll=ft.ScrollMode.AUTO), width=340, height=440),
             actions=[ft.TextButton("Закрыть", on_click=lambda e: close_dialog())]))
 
     def terms_needed():
@@ -2159,8 +2883,13 @@ def main(page: ft.Page):
             for rel in store.peer_files(peer):
                 cache_remove(rel)
         cache_remove(u.get("avatar_path"))
-        store.wipe()  # иначе следующий аккаунт увидит чужую переписку и ключи
-        try:  # и чужие файлы: вложения, истории, сохранённые GIF
+        # настройки устройства (оформление, ключ GIPHY, id устройства) к аккаунту не относятся — сохраняем
+        keep = {k: store.kv_get(k) for k in ("appearance", "giphy_key", "device_id")}
+        store.wipe()
+        for k, v in keep.items():
+            if v is not None:
+                store.kv_set(k, v)
+        try:
             shutil.rmtree(CACHE_DIR, ignore_errors=True)
             os.makedirs(CACHE_DIR, exist_ok=True)
         except Exception:
@@ -2174,7 +2903,6 @@ def main(page: ft.Page):
         render_auth_screen()
 
     def render_terms_gate():
-        """Показывается, если пользователь ещё не принял текущую версию соглашения."""
         state["screen"] = "terms"
         state["active_peer"] = None
         chat_view["list"] = None
@@ -2182,8 +2910,8 @@ def main(page: ft.Page):
         page.clean()
         page.floating_action_button = None
 
-        accept_btn = ft.ElevatedButton("Принять и продолжить", width=280, height=48, bgcolor="#2B5278",
-                                       color="white", disabled=True)
+        accept_btn = primary_button("Принять и продолжить", width=300)
+        accept_btn.disabled = True
         cb = ft.Checkbox(label="Я прочитал(а) и принимаю условия", value=False)
 
         def on_cb(e):
@@ -2195,7 +2923,7 @@ def main(page: ft.Page):
             u["terms_version"] = TERMS_VERSION
             u["terms_accepted_at"] = int(time.time())
             save_user()
-            page.run_thread(publish_profile)  # подписанная отметка о принятии уходит в профиль
+            page.run_thread(publish_profile)
             enter_app()
 
         cb.on_change = on_cb
@@ -2203,24 +2931,58 @@ def main(page: ft.Page):
 
         page.add(ft.Container(
             content=ft.Column([
-                ft.Text("Пользовательское соглашение", size=20, weight=ft.FontWeight.BOLD),
-                ft.Text("Условия изменились или ещё не приняты", size=12, color="#8E9BA8"),
-                ft.Container(content=ft.Column([ft.Text(TERMS_TEXT, size=13, selectable=True)],
+                ft.Text("Пользовательское соглашение", size=22, weight=ft.FontWeight.BOLD, color=T["text"]),
+                ft.Text("Условия изменились или ещё не приняты", size=12, color=T["muted"]),
+                ft.Container(content=ft.Column([ft.Text(TERMS_TEXT, size=13, selectable=True, color=T["text"])],
                                                scroll=ft.ScrollMode.AUTO),
-                             expand=True, bgcolor="#131C26", padding=12, border_radius=12),
+                             expand=True, bgcolor=T["card"], padding=14, border_radius=16),
                 cb,
                 accept_btn,
                 ft.TextButton("Не согласен — выйти из аккаунта",
                               on_click=lambda e: confirm("Выйти из аккаунта?", "Без принятия соглашения "
                                                          "пользоваться CatChat нельзя. Данные на этом устройстве "
-                                                         "будут удалены.", logout_and_wipe)),
+                                                         "будут удалены.", logout_and_wipe, yes_text="Выйти")),
             ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=10),
-            expand=True, padding=ft.padding.only(left=20, right=20, top=45, bottom=15)))
+            expand=True, bgcolor=T["bg"], padding=ft.padding.only(left=20, right=20, top=TOP_PAD + 10, bottom=15)))
+
+    # ------------------------------------------------------------ настройки: общие детали
+
+    def section(title, controls, footer=None):
+        col = [ft.Text(title.upper(), size=11, color=T["accent"], weight=ft.FontWeight.BOLD)] if title else []
+        col.append(ft.Container(content=ft.Column(controls, spacing=0), bgcolor=T["card"], border_radius=16,
+                                padding=ft.padding.symmetric(vertical=4)))
+        if footer:
+            col.append(ft.Text(footer, size=11, color=T["muted"]))
+        return ft.Column(col, spacing=6)
+
+    def nav_row(icon, title, subtitle=None, on_click=None, color=None, trailing=None):
+        return ft.ListTile(
+            leading=ft.Container(content=ft.Icon(icon, color="white", size=18), width=34, height=34,
+                                 border_radius=10, bgcolor=color or T["accent"], alignment=ft.alignment.center),
+            title=ft.Text(title, color=T["text"], size=15),
+            subtitle=ft.Text(subtitle, color=T["muted"], size=12) if subtitle else None,
+            trailing=trailing or (ft.Icon(ft.Icons.CHEVRON_RIGHT, color=T["faint"]) if on_click else None),
+            on_click=on_click, content_padding=ft.padding.symmetric(horizontal=14))
+
+    def switch_row(icon, title, subtitle, value, on_change, color=None):
+        return nav_row(icon, title, subtitle, color=color,
+                       trailing=ft.Switch(value=value, active_color=T["accent"],
+                                          on_change=lambda e: on_change(e.control.value)))
+
+    def screen_header(title, back):
+        return top_bar([icon_btn(ft.Icons.ARROW_BACK, lambda e: back(), "Назад (Esc)", color=T["text"]),
+                        ft.Text(title, size=18, weight=ft.FontWeight.BOLD, color=T["text"], expand=True)])
+
+    def centered(content):
+        """На широком окне ПК контент не растягивается на весь экран."""
+        return ft.Row([ft.Container(content=content, width=min(640, max(320, (page.width or 480) - 24)))],
+                      alignment=ft.MainAxisAlignment.CENTER)
 
     # ------------------------------------------------------------ настройки
 
     @locked
     def render_settings_screen():
+        close_layer(update=False)
         state["screen"] = "settings"
         state["active_peer"] = None
         chat_view["list"] = None
@@ -2230,9 +2992,11 @@ def main(page: ft.Page):
         u, ident = state["user"], state["identity"]
 
         def handle_avatar(path):
-            data = compress_image_bytes(path, max_size=250, quality=75)
+            data = compress_image_bytes(path, max_size=512, quality=82)
+            if data and len(data) > 120_000:
+                data = compress_image_bytes(path, max_size=360, quality=75)
             if not data:
-                show_notify("Не удалось сжать картинку")
+                show_notify("Не удалось сжать картинку", error=True)
                 return
             old = u.get("avatar_path")
             u["avatar_path"] = cache_write(f"avatar_me_{hashlib.sha1(data).hexdigest()[:8]}.jpg", data)
@@ -2240,11 +3004,23 @@ def main(page: ft.Page):
                 cache_remove(old)
             save_user()
             ok = publish_profile()
-            show_notify("Аватарка обновлена!" if ok else "Сохранено локально, но сервер не ответил")
-            render_settings_screen()
+            show_notify("Аватарка обновлена!" if ok else "Сохранено локально, но сервер не ответил", error=not ok)
+            if state["screen"] == "settings":
+                render_settings_screen()
 
         def pick_avatar(e):
             pick_file(lambda path, name: handle_avatar(path), "image")
+
+        def remove_avatar():
+            def go():
+                old = u.get("avatar_path")
+                u["avatar_path"] = None
+                save_user()
+                cache_remove(old)
+                publish_profile()
+                if state["screen"] == "settings":
+                    render_settings_screen()
+            page.run_thread(go)
 
         def toggle_hide_online(val):
             u["hide_online"] = val
@@ -2258,72 +3034,340 @@ def main(page: ft.Page):
             page.run_thread(lambda: show_notify("Настройки приватности сохранены" if publish_profile()
                                                 else "Сервер не ответил, попробуй ещё раз"))
 
-        name_field = ft.TextField(label="Мой ник (имя в чате)", value=u.get("name") or "", width=240,
-                                  border_radius=12, max_length=32)
+        name_field = text_field(label="Ник (имя в чате)", value=u.get("name") or "", max_length=32, expand=True,
+                                counter_text=" ")
 
-        def save_name(e):
+        def save_name(e=None):
             new = (name_field.value or "").strip()
             if not new:
-                show_notify("Ник не может быть пустым")
+                show_notify("Ник не может быть пустым", error=True)
                 return
             u["name"] = new
             save_user()
             page.run_thread(lambda: show_notify("Ник обновлён" if publish_profile()
                                                 else "Сохранено локально, сервер не ответил"))
+        name_field.on_submit = save_name
 
-        header = ft.Container(
-            content=ft.Row([
-                ft.IconButton(icon=ft.Icons.ARROW_BACK, icon_color="white", on_click=lambda e: render_chats_list()),
-                ft.Text("Настройки и Приватность", size=18, weight=ft.FontWeight.BOLD),
-            ]),
-            bgcolor="#17212B",
-            padding=ft.padding.only(left=5, right=15, top=35, bottom=10),
-        )
+        # ---- GIF
+        saved_key = store.kv_get("giphy_key") or ""
+        key_field = text_field(label="API-ключ GIPHY", value=saved_key, password=True, can_reveal_password=True,
+                               expand=True, hint_text="32 символа латиницей")
+        key_status = ft.Text("", size=12, color=T["muted"])
+        if not saved_key and clean_giphy_key(GIPHY_API_KEY):
+            key_status.value = "Используется ключ из main.py / переменной окружения."
+        key_ring = ft.ProgressRing(width=16, height=16, stroke_width=2, visible=False)
+
+        def check_key(e=None):
+            raw = (key_field.value or "").strip()
+            if raw and not clean_giphy_key(raw):
+                key_status.value, key_status.color = "Ключ выглядит неправильно: нужен 32-символьный API-ключ " \
+                                                     "из developers.giphy.com", T["danger"]
+                safe_update()
+                return
+            store.kv_set("giphy_key", raw)
+            if not raw:
+                key_status.value, key_status.color = "Ключ удалён. Работают только «Мои GIF».", T["muted"]
+                safe_update()
+                return
+            key_status.value, key_status.color = "Проверяем ключ…", T["muted"]
+            key_ring.visible = True
+            safe_update()
+
+            def go():
+                try:
+                    giphy_search("cat", raw, limit=1)
+                    key_status.value, key_status.color = "✓ Ключ работает — поиск GIF включён.", T["online"]
+                except GiphyError as ex:
+                    key_status.value, key_status.color = str(ex), T["danger"]
+                except Exception:
+                    key_status.value, key_status.color = "Не удалось проверить ключ", T["danger"]
+                key_ring.visible = False
+                safe_update()
+            page.run_thread(go)
+        key_field.on_submit = check_key
+
+        th_name = (THEMES.get(appearance.get("theme")) or THEMES["night"])["name"]
+        wall = appearance.get("wallpaper") or "none"
+        wall_name = {"none": "без фона", "custom": "своё фото"}.get(wall, WALLPAPERS.get(wall, ("",))[0])
+
+        profile_card = ft.Container(
+            content=ft.Column([
+                ft.Row([
+                    ft.Container(content=make_avatar_widget(u["username"], u.get("avatar_path"), radius=38),
+                                 on_click=lambda e: open_profile(me()), border_radius=40, tooltip="Мой профиль"),
+                    ft.Column([
+                        ft.Text(u.get("name") or u["username"], size=20, weight=ft.FontWeight.BOLD, color=T["text"]),
+                        ft.Text(f"@{u['username']}", size=14, color=T["link"], selectable=True),
+                    ], spacing=2, expand=True),
+                ], spacing=16),
+                ft.Row([
+                    ft.OutlinedButton("Сменить фото", icon=ft.Icons.PHOTO_CAMERA_OUTLINED, on_click=pick_avatar),
+                    ft.TextButton("Убрать", icon=ft.Icons.DELETE_OUTLINE, visible=bool(u.get("avatar_path")),
+                                  on_click=lambda e: confirm("Убрать фото?", "Аватарка пропадёт и у собеседников.",
+                                                             remove_avatar, yes_text="Убрать")),
+                ], spacing=8, wrap=True),
+                ft.Row([name_field, ft.IconButton(icon=ft.Icons.CHECK_CIRCLE, icon_color=T["accent"],
+                                                  tooltip="Сохранить ник", on_click=save_name)],
+                       vertical_alignment=ft.CrossAxisAlignment.START),
+            ], spacing=12),
+            bgcolor=T["card"], border_radius=16, padding=16)
 
         body = ft.Column([
-            ft.Container(height=15),
-            make_avatar_widget(u["username"], u.get("avatar_path"), radius=48),
-            ft.Text(u.get("name") or u["username"], size=20, weight=ft.FontWeight.BOLD),
-            ft.Text(f"@{u['username']}", size=14, color="#64B5F6", selectable=True),
-            ft.ElevatedButton("Загрузить фото из галереи (сжатие)", icon=ft.Icons.PHOTO_CAMERA, on_click=pick_avatar,
-                      bgcolor="#2B5278", color="white"),
-            ft.Row([name_field, ft.IconButton(icon=ft.Icons.CHECK, icon_color="#4CAF50", tooltip="Сохранить ник",
-                                              on_click=save_name)], alignment=ft.MainAxisAlignment.CENTER),
-            ft.Divider(height=25, color="#17212B"),
-            ft.Switch(label="Скрывать статус «в сети»", value=bool(u.get("hide_online")),
-                      on_change=lambda e: toggle_hide_online(e.control.value)),
-            ft.Switch(label="Запретить поиск меня по @user", value=bool(u.get("hide_search")),
-                      on_change=lambda e: toggle_hide_search(e.control.value)),
-            ft.Divider(height=25, color="#17212B"),
-            ft.Text("Мой отпечаток ключа:", size=12, color="#8E9BA8"),
-            ft.Text(fingerprint(ident["enc_pub"], ident["sign_pub"]), selectable=True, size=13),
+            profile_card,
+            section("Оформление", [
+                nav_row(ft.Icons.PALETTE_OUTLINED, "Тема, цвета и фон чата", f"{th_name} · фон: {wall_name}",
+                        on_click=lambda e: render_appearance_screen(), color="#8E6CEF"),
+            ]),
+            section("GIF (GIPHY)", [
+                ft.Container(content=ft.Column([
+                    ft.Row([key_field, key_ring,
+                            ft.IconButton(icon=ft.Icons.CHECK_CIRCLE, icon_color=T["accent"],
+                                          tooltip="Сохранить и проверить", on_click=check_key)],
+                           vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                    key_status,
+                    ft.TextButton("Получить бесплатный ключ на developers.giphy.com", icon=ft.Icons.OPEN_IN_NEW,
+                                  url="https://developers.giphy.com/dashboard/"),
+                ], spacing=4), padding=ft.padding.symmetric(horizontal=14, vertical=8)),
+            ], footer="Create an App → API → скопируй API Key. Без ключа работают «Мои GIF» и GIF с устройства."),
+            section("Приватность", [
+                switch_row(ft.Icons.VISIBILITY_OFF_OUTLINED, "Скрывать «в сети»", "Никто не увидит, что ты онлайн",
+                           bool(u.get("hide_online")), toggle_hide_online, color="#2FB67C"),
+                switch_row(ft.Icons.PERSON_SEARCH_OUTLINED, "Запретить поиск по @user",
+                           "Найти смогут только те, у кого ты уже есть", bool(u.get("hide_search")),
+                           toggle_hide_search, color="#F08A24"),
+            ]),
+            section("Безопасность", [
+                ft.Container(content=ft.Column([
+                    ft.Text("Мой отпечаток ключа", size=12, color=T["muted"]),
+                    ft.Text(fingerprint(ident["enc_pub"], ident["sign_pub"]), selectable=True, size=13,
+                            color=T["text"], font_family="monospace"),
+                ], spacing=4), padding=ft.padding.symmetric(horizontal=16, vertical=10)),
+            ], footer="Сверь его с собеседником, чтобы убедиться, что переписку никто не подменяет."),
+            section("О приложении", [
+                nav_row(ft.Icons.DESCRIPTION_OUTLINED, "Пользовательское соглашение",
+                        f"Принята версия {u.get('terms_version', '—')}", on_click=lambda e: open_terms(),
+                        color="#1FB5C4"),
+                nav_row(ft.Icons.LOGOUT, "Выйти из аккаунта", "Чаты и вложения на этом устройстве будут удалены",
+                        color=T["danger"],
+                        on_click=lambda e: confirm("Выйти из аккаунта?", "Чаты и вложения на этом устройстве "
+                                                   "будут удалены.", logout_and_wipe, yes_text="Выйти")),
+            ]),
+            ft.Text(f"CatChat {APP_VERSION} · © {COMPANY_NAME}", size=11, color=T["faint"],
+                    text_align=ft.TextAlign.CENTER),
             ft.Container(height=10),
-            ft.TextButton("Пользовательское соглашение", icon=ft.Icons.DESCRIPTION,
-                          on_click=lambda e: open_terms()),
-            ft.Text(f"Принято: версия {u.get('terms_version', '—')}. CatChat принадлежит компании {COMPANY_NAME}.",
-                    size=11, color="#8E9BA8", text_align=ft.TextAlign.CENTER),
-            ft.TextButton("Выйти из аккаунта", icon=ft.Icons.LOGOUT,
-                          on_click=lambda e: confirm("Выйти из аккаунта?", "Чаты и вложения на этом устройстве "
-                                                     "будут удалены.", logout_and_wipe)),
-        ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=12, scroll=ft.ScrollMode.AUTO, expand=True)
+        ], spacing=18, horizontal_alignment=ft.CrossAxisAlignment.STRETCH)
 
-        page.add(header, ft.Container(content=body, padding=20, expand=True))
+        page.add(ft.Column([
+            screen_header("Настройки", render_chats_list),
+            ft.Container(content=ft.Column([centered(body)], scroll=ft.ScrollMode.AUTO, expand=True),
+                         expand=True, bgcolor=T["bg"], padding=ft.padding.symmetric(horizontal=12, vertical=14)),
+        ], spacing=0, expand=True))
+
+    # ------------------------------------------------------------ оформление
+
+    @locked
+    def render_appearance_screen():
+        close_layer(update=False)
+        state["screen"] = "appearance"
+        state["active_peer"] = None
+        chat_view["list"] = None
+        ui["net_dot"] = ui["net_label"] = None
+        page.clean()
+        page.floating_action_button = None
+
+        def set_and_rerender(**kw):
+            appearance.update(kw)
+            save_appearance()
+            apply_theme()
+            render_appearance_screen()
+
+        def sample_bubble(text, mine):
+            fs = int(appearance.get("font_size") or 15)
+            fg = T["bubble_out_text"] if mine else T["text"]
+            return ft.Row([ft.Container(
+                content=ft.Column([ft.Text(text, size=fs, color=fg),
+                                   ft.Row([ft.Text("12:30", size=10, color=ft.Colors.with_opacity(0.6, fg))] +
+                                          ([ft.Icon(ft.Icons.DONE_ALL, size=14, color="#4FC3F7" if T["dark"]
+                                                    else T["accent"])] if mine else []),
+                                          spacing=3, tight=True)],
+                                  tight=True, spacing=2, horizontal_alignment=ft.CrossAxisAlignment.END),
+                bgcolor=T["bubble_out"] if mine else T["bubble_in"],
+                padding=ft.padding.only(left=12, right=10, top=7, bottom=5),
+                border_radius=ft.border_radius.only(top_left=18, top_right=18, bottom_left=18 if mine else 5,
+                                                    bottom_right=5 if mine else 18))],
+                alignment=ft.MainAxisAlignment.END if mine else ft.MainAxisAlignment.START)
+
+        def build_preview():
+            content = ft.Column([
+                date_chip(time.time()),
+                sample_bubble("Привет! Как тебе новый фон? 🐱", False),
+                sample_bubble("Огонь! Теперь чат выглядит по-моему 😎", True),
+            ], spacing=8)
+            return ft.Container(content=wallpaper_wrap(ft.Container(content=content, padding=14)), height=230,
+                                border_radius=18, clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
+                                border=ft.border.all(1, T["divider"]))
+
+        preview_holder = ft.Container(content=build_preview())
+
+        def refresh_preview():
+            preview_holder.content = build_preview()
+            safe_update()
+
+        # ---- темы
+        theme_chips = []
+        for key, th in THEMES.items():
+            sel = appearance.get("theme") == key
+            theme_chips.append(ft.Container(
+                content=ft.Column([
+                    ft.Container(content=ft.Column([
+                        ft.Container(height=8, width=40, bgcolor=th["bubble_in"], border_radius=4),
+                        ft.Container(height=8, width=30, bgcolor=T["accent"], border_radius=4),
+                    ], spacing=5, horizontal_alignment=ft.CrossAxisAlignment.END), bgcolor=th["bg"], width=70,
+                        height=50, border_radius=10, padding=8, border=ft.border.all(1, th["divider"])),
+                    ft.Text(th["name"], size=12, color=T["text"]),
+                ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=4, tight=True),
+                padding=6, border_radius=14, border=ft.border.all(2, T["accent"] if sel else "transparent"),
+                on_click=lambda e, k=key: set_and_rerender(theme=k)))
+
+        # ---- акценты
+        accent_dots = []
+        for key, acc in ACCENTS.items():
+            sel = appearance.get("accent") == key
+            accent_dots.append(ft.Container(
+                content=ft.Icon(ft.Icons.CHECK, color="white", size=18) if sel else None,
+                width=38, height=38, border_radius=19, bgcolor=acc[0], alignment=ft.alignment.center,
+                border=ft.border.all(3, T["text"]) if sel else None,
+                on_click=lambda e, k=key: set_and_rerender(accent=k)))
+
+        # ---- фоны
+        def choose_wall(wid):
+            set_and_rerender(wallpaper=wid)
+
+        def pick_custom_wall(e):
+            def got(path, name):  # фоновый поток
+                data = compress_image_bytes(path, max_size=1600, quality=82)
+                if not data:
+                    show_notify("Не удалось обработать картинку", error=True)
+                    return
+                rel = f"{WALL_REL}/wall_{hashlib.sha1(data).hexdigest()[:12]}.jpg"
+                try:
+                    with open(abs_path(rel), "wb") as f:
+                        f.write(data)
+                except Exception:
+                    traceback.print_exc()
+                    show_notify("Не удалось сохранить фон", error=True)
+                    return
+                old = appearance.get("wall_path")
+                if old and old != rel:
+                    try:
+                        os.remove(abs_path(old))
+                    except Exception:
+                        pass
+                    _file_b64_cached.cache_clear()
+                appearance.update(wallpaper="custom", wall_path=rel)
+                save_appearance()
+                show_notify("Фон установлен")
+                if state["screen"] == "appearance":
+                    render_appearance_screen()
+            pick_file(got, "image")
+
+        def wall_tile(wid, label, content=None, gradient=None, image=None, on_click=None):
+            sel = (appearance.get("wallpaper") or "none") == wid
+            return ft.Container(
+                content=ft.Column([
+                    ft.Container(content=content, width=72, height=96, border_radius=12, gradient=gradient,
+                                 image=image, bgcolor=T["bg"], alignment=ft.alignment.center,
+                                 border=ft.border.all(3, T["accent"]) if sel else ft.border.all(1, T["divider"])),
+                    ft.Text(label, size=11, color=T["text"] if sel else T["muted"], width=76, max_lines=1,
+                            overflow=ft.TextOverflow.ELLIPSIS, text_align=ft.TextAlign.CENTER),
+                ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=4, tight=True),
+                on_click=on_click or (lambda e, w=wid: choose_wall(w)))
+
+        walls = [wall_tile("none", "Без фона", content=ft.Icon(ft.Icons.BLOCK, color=T["faint"]))]
+        for wid, (label, colors) in WALLPAPERS.items():
+            walls.append(wall_tile(wid, label, gradient=ft.LinearGradient(
+                begin=ft.alignment.top_left, end=ft.alignment.bottom_right, colors=colors)))
+        csrc = img_src(appearance.get("wall_path"))
+        if csrc:
+            walls.append(wall_tile("custom", "Моё фото", image=ft.DecorationImage(fit=ft.ImageFit.COVER, **csrc)))
+        walls.append(wall_tile("_pick", "Загрузить…", content=ft.Icon(ft.Icons.ADD_PHOTO_ALTERNATE_OUTLINED,
+                                                                     color=T["accent"], size=28),
+                               on_click=pick_custom_wall))
+
+        def slider_changed(key, val, cast=float):
+            appearance[key] = cast(val)
+            save_appearance()
+            refresh_preview()
+
+        dim_slider = ft.Slider(min=0, max=0.8, divisions=16, value=float(appearance.get("wall_dim") or 0),
+                               label="{value}", active_color=T["accent"],
+                               on_change_end=lambda e: slider_changed("wall_dim", round(e.control.value, 2)))
+        blur_slider = ft.Slider(min=0, max=20, divisions=20, value=float(appearance.get("wall_blur") or 0),
+                                label="{value}", active_color=T["accent"],
+                                on_change_end=lambda e: slider_changed("wall_blur", round(e.control.value)))
+        font_slider = ft.Slider(min=12, max=22, divisions=10, value=int(appearance.get("font_size") or 15),
+                                label="{value}", active_color=T["accent"],
+                                on_change_end=lambda e: slider_changed("font_size", round(e.control.value), int))
+
+        def toggle_in_list(val):
+            appearance["wall_in_list"] = bool(val)
+            save_appearance()
+
+        def labeled(title, ctrl, hint=None):
+            items = [ft.Text(title, size=13, color=T["text"])]
+            if hint:
+                items.append(ft.Text(hint, size=11, color=T["muted"]))
+            items.append(ctrl)
+            return ft.Container(content=ft.Column(items, spacing=2), padding=ft.padding.symmetric(horizontal=14,
+                                                                                                vertical=6))
+
+        def reset(e):
+            appearance.clear()
+            appearance.update(DEFAULT_APPEARANCE)
+            save_appearance()
+            apply_theme()
+            render_appearance_screen()
+
+        body = ft.Column([
+            preview_holder,
+            section("Тема", [ft.Container(content=ft.Row(theme_chips, wrap=True, spacing=6, run_spacing=6),
+                                          padding=10)]),
+            section("Акцентный цвет", [ft.Container(content=ft.Row(accent_dots, wrap=True, spacing=12,
+                                                                   run_spacing=12), padding=14)]),
+            section("Фон чата", [
+                ft.Container(content=ft.Row(walls, wrap=True, spacing=10, run_spacing=10), padding=12),
+                labeled("Затемнение фона", dim_slider, "чтобы текст хорошо читался на ярких картинках"),
+                labeled("Размытие фона", blur_slider),
+                switch_row(ft.Icons.VIEW_LIST_OUTLINED, "Фон и в списке чатов", "Показывать фон на главном экране",
+                           bool(appearance.get("wall_in_list")), toggle_in_list, color="#1FB5C4"),
+            ]),
+            section("Текст", [labeled("Размер шрифта сообщений", font_slider)]),
+            ft.Row([ft.TextButton("Сбросить оформление", icon=ft.Icons.RESTART_ALT, on_click=reset)],
+                   alignment=ft.MainAxisAlignment.CENTER),
+            ft.Container(height=10),
+        ], spacing=18, horizontal_alignment=ft.CrossAxisAlignment.STRETCH)
+
+        page.add(ft.Column([
+            screen_header("Оформление", render_settings_screen),
+            ft.Container(content=ft.Column([centered(body)], scroll=ft.ScrollMode.AUTO, expand=True),
+                         expand=True, bgcolor=T["bg"], padding=ft.padding.symmetric(horizontal=12, vertical=14)),
+        ], spacing=0, expand=True))
 
     # ------------------------------------------------------------ поиск
 
-    def open_search_dialog(e):
-        search_field = ft.TextField(label="@user друга (например: @user)", autofocus=True, border_radius=12)
-        status_lbl = ft.Text("", color="#EF5350", size=12)
+    def open_search_dialog(e=None):
+        search_field = text_field(label="@user друга", prefix_text="@", autofocus=True)
+        status_lbl = ft.Text("", color=T["danger"], size=12, expand=True)
         ring = ft.ProgressRing(width=18, height=18, stroke_width=2, visible=False)
-        find_btn = ft.ElevatedButton("Найти", bgcolor="#2B5278", color="white")
+        find_btn = ft.ElevatedButton("Найти", bgcolor=T["accent"], color="white", icon=ft.Icons.SEARCH)
 
-        def set_status(text, color="#EF5350", busy=False):
-            status_lbl.value, status_lbl.color = text, color
+        def set_status(text, color=None, busy=False):
+            status_lbl.value, status_lbl.color = text, color or T["danger"]
             ring.visible = busy
             find_btn.disabled = busy
             safe_update()
 
-        def do_search(target):  # работает в фоновом потоке
+        def do_search(target):
             res = fetch_profiles([target])
             if res == "ERROR":
                 set_status("Ошибка связи с сервером!")
@@ -2340,7 +3384,7 @@ def main(page: ft.Page):
                 return
             result = pin_contact(p)
             if result == "changed":
-                show_notify(f"⚠ У {display_name(target)} изменился ключ шифрования!")
+                show_notify(f"⚠ У {display_name(target)} изменился ключ шифрования!", error=True)
             store.ensure_chat(target)
             subscribe_peer(target)
             close_dialog()
@@ -2351,46 +3395,39 @@ def main(page: ft.Page):
             if not target:
                 return
             if target == me():
-                set_status("Это твой собственный ник :)")
+                set_status("Это твой собственный @user :)")
                 return
             if not valid_nick(target):
                 set_status("@user: латиница и цифры, минимум 3 символа")
                 return
-            set_status("Ищем пользователя...", "#64B5F6", busy=True)
+            set_status("Ищем пользователя…", T["link"], busy=True)
             page.run_thread(do_search, target)
 
         find_btn.on_click = start_chat
         search_field.on_submit = start_chat
         open_dialog(ft.AlertDialog(
-            title=ft.Text("Поиск по @user"),
-            content=ft.Column([search_field, ft.Row([ring, status_lbl], spacing=8)], tight=True),
+            title=ft.Text("Новый чат", weight=ft.FontWeight.BOLD),
+            content=ft.Column([
+                ft.Text("Введи @user друга — его можно скопировать в профиле.", size=12, color=T["muted"]),
+                search_field, ft.Row([ring, status_lbl], spacing=8)], tight=True, width=320, spacing=10),
             actions=[ft.TextButton("Отмена", on_click=lambda e: close_dialog()), find_btn]))
 
     # ------------------------------------------------------------ список чатов
 
     @locked
     def render_chats_list():
+        close_layer(update=False)
         state["screen"] = "chats"
         state["active_peer"] = None
         chat_view["list"] = None
+        chat_view["status"] = None
         page.clean()
 
-        net_dot = ft.Icon(ft.Icons.CIRCLE, size=10, color="#EF5350")
-        net_label = ft.Text("", size=11, color="#8E9BA8")
+        net_dot = ft.Container(width=8, height=8, border_radius=4, bgcolor=T["danger"])
+        net_label = ft.Text("", size=12, color=T["muted"])
         ui["net_dot"], ui["net_label"] = net_dot, net_label
 
-        header = ft.Container(
-            content=ft.Row([
-                ft.Column([ft.Text(f"🐱 CatChat {APP_VERSION}", size=20, weight=ft.FontWeight.BOLD),
-                           ft.Row([net_dot, net_label], spacing=5)], spacing=0),
-                ft.IconButton(icon=ft.Icons.SETTINGS, icon_color="white", tooltip="Настройки",
-                              on_click=lambda e: render_settings_screen()),
-            ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
-            bgcolor="#17212B",
-            padding=ft.padding.only(left=18, right=10, top=35, bottom=8),
-        )
-
-        for old_story in store.expired_stories():  # истории живут 24 часа — чистим вместе с файлами
+        for old_story in store.expired_stories():
             cache_remove(old_story.get("media_path"))
             store.delete_story(old_story["author"])
 
@@ -2402,82 +3439,173 @@ def main(page: ft.Page):
             c = contacts.get(nick)
             return c["avatar_path"] if c else None
 
-        stories_row = ft.Row(scroll=ft.ScrollMode.AUTO, spacing=12)
+        search_field = text_field(hint_text="Поиск по чатам", prefix_icon=ft.Icons.SEARCH, height=44,
+                                  content_padding=ft.padding.symmetric(horizontal=12, vertical=0),
+                                  value=state.get("chat_filter") or "", text_size=14, border_radius=22)
+        search_box = ft.Container(content=search_field, padding=ft.padding.only(left=12, right=12, top=4, bottom=6),
+                                  bgcolor=T["panel"], visible=bool(state.get("chat_filter")))
+
+        def toggle_search(e):
+            search_box.visible = not search_box.visible
+            if not search_box.visible and state.get("chat_filter"):
+                state["chat_filter"] = ""
+                search_field.value = ""
+                fill_list()
+            safe_update()
+            if search_box.visible:
+                try:
+                    search_field.focus()
+                except Exception:
+                    pass
+
+        me_nick = me()
+        header = top_bar([
+            ft.Container(content=make_avatar_widget(me_nick, avatar_of(me_nick), radius=19),
+                         on_click=lambda e: open_profile(me_nick), border_radius=20, tooltip="Мой профиль",
+                         padding=ft.padding.only(left=6)),
+            ft.Container(width=6),
+            ft.Column([ft.Text("CatChat", size=20, weight=ft.FontWeight.BOLD, color=T["text"]),
+                       ft.Row([net_dot, net_label], spacing=6, vertical_alignment=ft.CrossAxisAlignment.CENTER)],
+                      spacing=0, expand=True),
+            icon_btn(ft.Icons.SEARCH, toggle_search, "Поиск по чатам"),
+            icon_btn(ft.Icons.PALETTE_OUTLINED, lambda e: render_appearance_screen(), "Оформление"),
+            icon_btn(ft.Icons.SETTINGS_OUTLINED, lambda e: render_settings_screen(), "Настройки"),
+        ])
+
+        # ---- истории
+        stories_row = ft.Row(scroll=ft.ScrollMode.AUTO, spacing=14)
+        my_story = store.get_story(me_nick)
         stories_row.controls.append(ft.Container(
             content=ft.Column([
-                ft.CircleAvatar(content=ft.Icon(ft.Icons.ADD, color="white"), bgcolor="#2B5278", radius=24),
-                ft.Text("История", size=11, color="#8E9BA8"),
-            ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=3),
-            on_click=open_create_story))
+                ft.Stack([
+                    ft.Container(content=make_avatar_widget(me_nick, avatar_of(me_nick), radius=24),
+                                 padding=2, border_radius=28,
+                                 border=ft.border.all(2, T["accent"]) if my_story else None),
+                    ft.Container(content=ft.Icon(ft.Icons.ADD, color="white", size=14), width=20, height=20,
+                                 border_radius=10, bgcolor=T["accent"], alignment=ft.alignment.center,
+                                 border=ft.border.all(2, T["panel"]), right=0, bottom=0),
+                ], width=56, height=56),
+                ft.Text("Моя история", size=11, color=T["muted"], width=66, text_align=ft.TextAlign.CENTER,
+                        max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
+            ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=3, tight=True),
+            on_click=lambda e: view_story(my_story) if my_story else open_create_story(),
+            on_long_press=lambda e: open_create_story(), tooltip="Нажми — посмотреть/создать, долго — новая"))
         for s in store.fresh_stories():
+            if s["author"] == me_nick:
+                continue
             stories_row.controls.append(ft.Container(
                 content=ft.Column([
-                    ft.Container(content=make_avatar_widget(s["author"], avatar_of(s["author"]), radius=22),
-                                 border=ft.border.all(2, "#64B5F6"), border_radius=26, padding=2),
-                    ft.Text(display_name(s["author"]), size=11, color="white", width=60, max_lines=1,
+                    ft.Container(content=make_avatar_widget(s["author"], avatar_of(s["author"]), radius=24),
+                                 padding=2, border_radius=30,
+                                 border=ft.border.all(2.5, T["accent"])),
+                    ft.Text(display_name(s["author"]), size=11, color=T["text"], width=66, max_lines=1,
                             overflow=ft.TextOverflow.ELLIPSIS, text_align=ft.TextAlign.CENTER),
-                ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=2),
+                ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=3, tight=True),
                 on_click=lambda e, sd=s: view_story(sd)))
-        stories_bar = ft.Container(content=stories_row, bgcolor="#131C26",
-                                   padding=ft.padding.symmetric(horizontal=14, vertical=8))
+        stories_bar = ft.Container(content=stories_row, bgcolor=T["panel"],
+                                   padding=ft.padding.only(left=14, right=14, top=4, bottom=10))
 
-        chats_col = ft.ListView(expand=True, spacing=2, padding=10)
-        unread = store.unread_counts(me())
+        # ---- чаты
+        chats_col = ft.ListView(expand=True, spacing=4, padding=ft.padding.symmetric(horizontal=8, vertical=8))
+        unread = store.unread_counts(me_nick)
         items = []
         for row in store.all("SELECT peer, created FROM chats"):
             last = store.last_message(row["peer"])
             items.append((last["ts"] if last else row["created"], row["peer"], last))
         items.sort(key=lambda x: x[0], reverse=True)
 
-        def ask_delete(peer):
-            def go():
-                for rel in store.peer_files(peer):
-                    cache_remove(rel)
-                c = store.get_contact(peer)
-                if c:
-                    cache_remove(c.get("avatar_path"))
-                store.delete_chat(peer)
-                unsubscribe_peer(peer)
-                render_chats_list()
-            confirm("Удалить чат?", f"Чат с {display_name(peer)} и сохранённый ключ будут удалены.", go)
+        def hover(e):
+            e.control.bgcolor = T["hover"] if e.data == "true" else (
+                ft.Colors.with_opacity(0.82, T["card"]) if appearance.get("wall_in_list") and
+                appearance.get("wallpaper") != "none" else None)
+            e.control.update()
 
-        if not items:
-            chats_col.controls.append(ft.Container(
-                content=ft.Column([
-                    ft.Text("Пока нет чатов", size=18, color="#8E9BA8"),
-                    ft.Text("Нажми + внизу, чтобы найти друга по @user", size=13, color="#5C6B7A"),
-                ], horizontal_alignment=ft.CrossAxisAlignment.CENTER),
-                padding=40, alignment=ft.alignment.center))
-        for ts, peer, last in items:
-            preview = "Чат создан" if last is None else msg_preview(last)
-            right = [ft.Text(fmt_time(ts) if last else "", size=12, color="#8E9BA8")]
+        def chat_item(ts, peer, last):
+            preview = "Чат создан — напиши первым" if last is None else msg_preview(last)
             n = unread.get(peer, 0)
+            meta_row = [ft.Text(fmt_list_time(ts) if last else "", size=12,
+                                color=T["accent"] if n else T["muted"])]
+            preview_row = []
+            if last and last["sender"] == me_nick:
+                icon_name, color = tick_style(last.get("status", ST_SENT))
+                if color != "#4FC3F7" and color != T["accent"]:
+                    color = T["muted"]
+                preview_row.append(ft.Icon(icon_name, size=15, color=color))
+            if typing_until.get(peer, 0) > time.time():
+                preview, pcolor = "печатает…", T["link"]
+            else:
+                pcolor = T["muted"]
+            preview_row.append(ft.Text(preview, size=14, color=pcolor, max_lines=1,
+                                       overflow=ft.TextOverflow.ELLIPSIS, expand=True))
             if n:
-                right.append(ft.Container(content=ft.Text(str(n), size=11, color="white"), bgcolor="#2B5278",
-                                          border_radius=10, padding=ft.padding.symmetric(horizontal=7, vertical=1)))
-            chats_col.controls.append(ft.Container(
+                preview_row.append(ft.Container(content=ft.Text(str(n) if n < 100 else "99+", size=11, color="white",
+                                                                weight=ft.FontWeight.BOLD),
+                                                bgcolor=T["accent"], border_radius=11, alignment=ft.alignment.center,
+                                                padding=ft.padding.symmetric(horizontal=7, vertical=2)))
+            if peer in state["key_alerts"]:
+                preview_row.append(ft.Icon(ft.Icons.WARNING_AMBER_ROUNDED, color=T["danger"], size=16))
+            on_wall = appearance.get("wall_in_list") and appearance.get("wallpaper") != "none"
+            item = ft.Container(
                 content=ft.Row([
-                    ft.Container(content=make_avatar_widget(peer, avatar_of(peer), radius=24),
-                                 on_click=lambda e, p=peer: open_profile(p)),  # тап по аватарке = профиль
+                    ft.Container(content=make_avatar_widget(peer, avatar_of(peer), radius=26,
+                                                            online=state["peer_online"].get(peer, False)),
+                                 on_click=lambda e, p=peer: open_profile(p), border_radius=28,
+                                 tooltip="Профиль"),
                     ft.Column([
                         ft.Row([ft.Text(display_name(peer), weight=ft.FontWeight.BOLD, size=16, expand=True,
-                                        max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
-                                ft.Row(right, spacing=6)], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
-                        ft.Text(preview, size=14, color="#8E9BA8", max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
+                                        max_lines=1, overflow=ft.TextOverflow.ELLIPSIS, color=T["text"]),
+                                *meta_row], spacing=6),
+                        ft.Row(preview_row, spacing=4),
                     ], expand=True, spacing=3),
                 ], spacing=12),
-                padding=12, border_radius=12, bgcolor="#131C26",
+                padding=ft.padding.symmetric(horizontal=10, vertical=10), border_radius=16,
+                bgcolor=ft.Colors.with_opacity(0.82, T["card"]) if on_wall else None,
                 on_click=lambda e, p=peer: render_chat_room(p),
-                on_long_press=lambda e, p=peer: ask_delete(p)))
+                on_long_press=lambda e, p=peer: ask_delete_chat(p),
+                on_hover=hover)
+            return ft.GestureDetector(content=item, on_secondary_tap=lambda e, p=peer: ask_delete_chat(p))
 
-        page.floating_action_button = ft.FloatingActionButton(icon=ft.Icons.ADD, bgcolor="#2B5278",
-                                                              on_click=open_search_dialog)
-        page.add(header, stories_bar, chats_col)
+        def fill_list():
+            flt = (state.get("chat_filter") or "").strip().lower()
+            controls = []
+            for ts, peer, last in items:
+                if flt and flt not in display_name(peer).lower() and flt not in peer:
+                    continue
+                controls.append(chat_item(ts, peer, last))
+            if not items:
+                controls.append(ft.Container(
+                    content=ft.Column([
+                        ft.Text("🐱", size=64),
+                        ft.Text("Пока нет чатов", size=18, color=T["text"], weight=ft.FontWeight.BOLD),
+                        ft.Text("Нажми ✎ внизу и найди друга по @user", size=13, color=T["muted"]),
+                        ft.Container(height=6),
+                        primary_button("Найти друга", open_search_dialog, icon=ft.Icons.PERSON_ADD_ALT_1),
+                    ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=6),
+                    padding=40, alignment=ft.alignment.center))
+            elif not controls:
+                controls.append(ft.Container(content=ft.Text("Ничего не найдено", color=T["muted"]), padding=30,
+                                             alignment=ft.alignment.center))
+            chats_col.controls = controls
+
+        def on_filter(e):
+            state["chat_filter"] = search_field.value or ""
+            fill_list()
+            safe_update()
+
+        search_field.on_change = on_filter
+        fill_list()
+
+        page.floating_action_button = ft.FloatingActionButton(
+            icon=ft.Icons.EDIT_OUTLINED, bgcolor=T["accent"], foreground_color="white", tooltip="Новый чат",
+            on_click=open_search_dialog, shape=ft.RoundedRectangleBorder(radius=18))
+        page.add(ft.Column([header, search_box, stories_bar, wallpaper_wrap(chats_col, for_list=True)],
+                           spacing=0, expand=True))
         update_net_indicator()
 
     # ------------------------------------------------------------ вход / регистрация
 
     def render_auth_screen():
+        close_layer(update=False)
         state["screen"] = "auth"
         state["active_peer"] = None
         chat_view["list"] = None
@@ -2486,36 +3614,42 @@ def main(page: ft.Page):
         page.floating_action_button = None
         is_reg = (state["auth_mode"] == "register")
 
-        name_field = ft.TextField(label="Твой ник (например: Пользователь)", width=280, border_radius=12, visible=is_reg)
-        nick_field = ft.TextField(label="@user (латиницей, например: user)", width=280, border_radius=12)
-        pass_field = ft.TextField(label="Пароль от аккаунта", width=280, border_radius=12,
-                                  password=True, can_reveal_password=True)
-        err_text = ft.Text("", color="#EF5350", size=13, text_align=ft.TextAlign.CENTER)
-        terms_cb = ft.Checkbox(value=False)
+        name_field = text_field(label="Твой ник (как тебя будут видеть)", prefix_icon=ft.Icons.PERSON_OUTLINE,
+                                visible=is_reg)
+        nick_field = text_field(label="@user (латиница и цифры)", prefix_icon=ft.Icons.ALTERNATE_EMAIL)
+        pass_field = text_field(label="Пароль (минимум 6 символов)", prefix_icon=ft.Icons.LOCK_OUTLINE,
+                                password=True, can_reveal_password=True)
+        err_text = ft.Text("", color=T["danger"], size=13, text_align=ft.TextAlign.CENTER)
+        terms_cb = ft.Checkbox(value=False, active_color=T["accent"])
         terms_row = ft.Row([
             terms_cb,
-            ft.Column([ft.Text("Я принимаю условия", size=12),
-                       ft.TextButton("Пользовательское соглашение", on_click=lambda e: open_terms())], spacing=0),
-        ], width=280, visible=is_reg)
-        ring = ft.ProgressRing(width=22, height=22, stroke_width=3, visible=False)
-        action_btn = ft.ElevatedButton("Создать аккаунт" if is_reg else "Войти в аккаунт", width=280, height=48,
-                               bgcolor="#2B5278", color="white")
+            ft.Column([ft.Text("Я принимаю условия", size=12, color=T["text"]),
+                       ft.TextButton("Пользовательское соглашение", on_click=lambda e: open_terms(),
+                                     style=ft.ButtonStyle(padding=0))], spacing=0, tight=True),
+        ], visible=is_reg)
+        ring = ft.ProgressRing(width=22, height=22, stroke_width=3, visible=False, color=T["accent"])
+        action_btn = primary_button("Создать аккаунт" if is_reg else "Войти", height=50)
 
-        def switch_mode(e):
-            state["auth_mode"] = "login" if is_reg else "register"
-            render_auth_screen()
+        def switch_mode(mode):
+            if state["auth_mode"] != mode:
+                state["auth_mode"] = mode
+                render_auth_screen()
 
-        switch_btn = ft.TextButton("Уже есть аккаунт? Войти" if is_reg else "Нет аккаунта? Зарегистрироваться",
-                                   on_click=switch_mode)
+        def seg(label, mode):
+            sel = state["auth_mode"] == mode
+            return ft.Container(content=ft.Text(label, size=14, weight=ft.FontWeight.W_600,
+                                                color="white" if sel else T["muted"]),
+                                bgcolor=T["accent"] if sel else None, border_radius=12, expand=True,
+                                alignment=ft.alignment.center, padding=10, on_click=lambda e: switch_mode(mode))
 
         def busy(text):
-            err_text.value, err_text.color = text, "#64B5F6"
+            err_text.value, err_text.color = text, T["link"]
             ring.visible = True
             action_btn.disabled = True
             safe_update()
 
         def fail(text):
-            err_text.value, err_text.color = text, "#EF5350"
+            err_text.value, err_text.color = text, T["danger"]
             ring.visible = False
             action_btn.disabled = False
             safe_update()
@@ -2528,7 +3662,7 @@ def main(page: ft.Page):
             else:
                 enter_app()
 
-        def do_auth(nick, pwd, name):  # фоновый поток: тут сеть и PBKDF2
+        def do_auth(nick, pwd, name):
             res = fetch_profiles([nick])
             if res == "ERROR":
                 fail("Нет связи с сервером!")
@@ -2537,7 +3671,7 @@ def main(page: ft.Page):
 
             if is_reg:
                 if existing:
-                    fail(f"@{nick} уже занят! Переключись на «Войти».")
+                    fail(f"@{nick} уже занят! Переключись на «Вход».")
                     return
                 identity = generate_identity()
                 state["identity"] = identity
@@ -2553,13 +3687,13 @@ def main(page: ft.Page):
                 return
 
             if not existing:
-                fail("Неверный ник или пароль!")
+                fail("Неверный @user или пароль!")
                 return
             if not existing.get("_valid"):
                 fail("Профиль в реестре повреждён или подделан.")
                 return
             if not verify_password(pwd, existing.get("auth", {})):
-                fail("Неверный ник или пароль!")
+                fail("Неверный @user или пароль!")
                 return
             try:
                 identity = unwrap_identity(existing["key_blob"], pwd, nick)
@@ -2595,24 +3729,85 @@ def main(page: ft.Page):
             if is_reg and not terms_cb.value:
                 fail("Чтобы зарегистрироваться, прими Пользовательское соглашение.")
                 return
-            busy("Соединение с сервером...")
+            busy("Соединение с сервером…")
             page.run_thread(do_auth, nick, pwd, name)
 
         action_btn.on_click = submit_auth
         pass_field.on_submit = submit_auth
+        nick_field.on_submit = lambda e: pass_field.focus()
+        name_field.on_submit = lambda e: nick_field.focus()
+
+        acc = T["accent"]
+        logo = ft.Container(content=ft.Text("🐱", size=46), width=96, height=96, border_radius=30,
+                            alignment=ft.alignment.center,
+                            gradient=ft.LinearGradient(begin=ft.alignment.top_left, end=ft.alignment.bottom_right,
+                                                       colors=[acc, ft.Colors.with_opacity(0.6, acc)]),
+                            shadow=ft.BoxShadow(blur_radius=24, color=ft.Colors.with_opacity(0.45, acc),
+                                                offset=ft.Offset(0, 8)))
+        card = ft.Container(
+            content=ft.Column([
+                ft.Container(content=ft.Row([seg("Регистрация", "register"), seg("Вход", "login")], spacing=4),
+                             bgcolor=T["input"], border_radius=14, padding=4),
+                name_field, nick_field, pass_field, terms_row, err_text,
+                ft.Row([ring], alignment=ft.MainAxisAlignment.CENTER, visible=True),
+                action_btn,
+            ], spacing=12, horizontal_alignment=ft.CrossAxisAlignment.STRETCH),
+            bgcolor=T["card"], border_radius=24, padding=20, width=380,
+            shadow=ft.BoxShadow(blur_radius=30, color=ft.Colors.with_opacity(0.25, "black"), offset=ft.Offset(0, 10)))
 
         page.add(ft.Container(
             content=ft.Column([
-                ft.Text("🐱", size=60),
-                ft.Text(f"CatChat {APP_VERSION}", size=30, weight=ft.FontWeight.BOLD),
-                ft.Text("Для тех, кому надоел MAX", size=14, color="#8E9BA8"),
-                ft.Container(height=10),
-                name_field, nick_field, pass_field, terms_row, err_text, ring, action_btn, switch_btn,
+                ft.Container(height=TOP_PAD),
+                logo,
+                ft.Text("CatChat", size=32, weight=ft.FontWeight.BOLD, color=T["text"]),
+                ft.Text("Защищённый мессенджер · сквозное шифрование", size=13, color=T["muted"]),
+                ft.Container(height=8),
+                card,
                 ft.Container(height=4),
-                ft.Text(f"© {COMPANY_NAME}", size=11, color="#5C6B7A"),
+                ft.Text(f"v{APP_VERSION} · © {COMPANY_NAME}", size=11, color=T["faint"]),
             ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, alignment=ft.MainAxisAlignment.CENTER,
-                scroll=ft.ScrollMode.AUTO),
-            expand=True, alignment=ft.alignment.center))
+                scroll=ft.ScrollMode.AUTO, spacing=8),
+            expand=True, alignment=ft.alignment.center, padding=16,
+            gradient=ft.LinearGradient(begin=ft.alignment.top_center, end=ft.alignment.bottom_center,
+                                       colors=[ft.Colors.with_opacity(0.22, acc), T["bg"], T["bg"]])))
+
+    # ------------------------------------------------------------ клавиатура и закрытие окна (ПК)
+
+    def on_key(e: ft.KeyboardEvent):
+        if e.key != "Escape":
+            return
+        if layer["ctrl"] is not None:
+            close_layer()
+            return
+        if dialogs:
+            return  # диалог закрывается сам
+        scr = state["screen"]
+        if scr == "chat":
+            render_chats_list()
+        elif scr == "profile":
+            profile_go_back()
+        elif scr == "appearance":
+            render_settings_screen()
+        elif scr == "settings":
+            render_chats_list()
+
+    page.on_keyboard_event = on_key
+
+    if is_desktop:
+        def on_window_event(e):
+            if e.type == ft.WindowEventType.CLOSE:
+                try:
+                    stop_mqtt()  # собеседники сразу видят «не в сети», а не через ~45 с по LWT
+                except Exception:
+                    traceback.print_exc()
+                finally:
+                    page.window.destroy()
+        try:
+            page.window.prevent_close = True
+            page.window.on_event = on_window_event
+            page.update()
+        except Exception:
+            traceback.print_exc()
 
     # ------------------------------------------------------------ старт
 
