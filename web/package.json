@@ -1,0 +1,18 @@
+{
+  "name": "catchat-web",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "build": "esbuild src/app.js --bundle --minify --target=es2022 --outfile=static/app.js",
+    "test:browser": "node tests/browser.mjs"
+  },
+  "dependencies": {
+    "@noble/curves": "1.9.7",
+    "@noble/hashes": "1.8.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.51.1",
+    "esbuild": "0.25.5"
+  }
+}

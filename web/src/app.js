@@ -1,0 +1,1611 @@
+import * as C from "./crypto.js";
+
+const $ = (s, root = document) => root.querySelector(s);
+const $$ = (s, root = document) => [...root.querySelectorAll(s)];
+const app = $("#app");
+const icons = {
+  chat: '<path d="M21 11.5a8.5 8.5 0 0 1-8.5 8.5H4l-2 2V11.5a9.5 9.5 0 0 1 19 0Z"/><path d="M7 11h10M7 15h6"/>',
+  search: '<circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  settings:
+    '<path d="m10 3-1 3-3 1-3 3 2 3v3l3 2 3 3 3-2 3-1 3-3-2-3V9l-3-2-2-4Z"/><circle cx="12" cy="12" r="3"/>',
+  lock: '<rect x="5" y="10" width="14" height="11" rx="3"/><path d="M8 10V7a4 4 0 0 1 8 0v3M12 14v3"/>',
+  arrow: '<path d="M19 12H5m6-6-6 6 6 6"/>',
+  send: '<path d="m3 3 19 9-19 9 4-9-4-9ZM7 12h15"/>',
+  attach: '<path d="m8 13 7-7a3 3 0 0 1 4 4L9 20a5 5 0 0 1-7-7L13 2"/>',
+  smile:
+    '<circle cx="12" cy="12" r="9"/><path d="M8 14s1 3 4 3 4-3 4-3M8 8h.01M16 8h.01"/>',
+  mic: '<rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3M8 22h8"/>',
+  more: '<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
+  shield:
+    '<path d="m12 2 9 4v6c0 6-9 10-9 10S3 18 3 12V6Z"/><path d="m8 12 3 3 5-6"/>',
+  logout: '<path d="M9 3H4v18h5M13 7l5 5-5 5M8 12h14"/>',
+  download: '<path d="M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5"/>',
+  close: '<path d="m6 6 12 12M6 18 18 6"/>',
+  sun: '<circle cx="12" cy="12" r="4"/><path d="M12 1v2M12 21v2M1 12h2M21 12h2M4 4l2 2M18 18l2 2M4 20l2-2M18 6l2-2"/>',
+  check: '<path d="m4 12 5 5L20 6"/>',
+  group:
+    '<circle cx="9" cy="8" r="3"/><path d="M2 21v-3a7 7 0 0 1 14 0v3M16 5a3 3 0 0 1 0 6M19 14a5 5 0 0 1 3 5v2"/>',
+};
+const icon = (n, cls = "") =>
+  `<svg class="icon ${cls}" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${icons[n] || icons.chat}</svg>`;
+const logo = () =>
+  '<img class="brand-logo" src="/icon.png" alt="CatChat" width="150" height="150" decoding="async">';
+const esc = (s) =>
+  String(s ?? "").replace(
+    /[&<>"']/g,
+    (c) =>
+      ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[
+        c
+      ],
+  );
+const button = (label, ic, cls = "icon-btn", extra = "") =>
+  `<button class="${cls}" title="${esc(label)}" aria-label="${esc(label)}" ${extra}>${icon(ic)}</button>`;
+const validNick = (n) => /^[a-z0-9]{3,32}$/.test(n);
+const nickOf = (p) => p?.username || "";
+const S = {
+  config: null,
+  profile: null,
+  ident: null,
+  key: null,
+  vault: null,
+  peer: null,
+  filter: "",
+  tab: "all",
+  reply: null,
+  recording: null,
+  typing: {},
+  online: {},
+  busy: false,
+  generation: 0,
+};
+let dbPromise;
+function db() {
+  return (dbPromise ||= new Promise((resolve, reject) => {
+    const r = indexedDB.open("catchat-web", 1);
+    r.onupgradeneeded = () => r.result.createObjectStore("vaults");
+    r.onsuccess = () => resolve(r.result);
+    r.onerror = () => reject(r.error);
+  }));
+}
+async function disk(mode, key, value) {
+  const d = await db();
+  return new Promise((resolve, reject) => {
+    const t = d.transaction("vaults", mode);
+    const r = t
+      .objectStore("vaults")
+      [
+        mode === "readonly" ? "get" : "put"
+      ](...(mode === "readonly" ? [key] : [value, key]));
+    t.oncomplete = () => resolve(r.result);
+    t.onerror = () => reject(t.error);
+  });
+}
+let saving = Promise.resolve();
+function save() {
+  if (!S.vault) return Promise.resolve();
+  const key = S.key,
+    nick = S.profile.username,
+    snapshot = structuredClone(S.vault);
+  saving = saving
+    .catch(() => {})
+    .then(async () => disk("readwrite", nick, await C.seal(key, snapshot)));
+  saving.catch(() =>
+    toast(
+      "Не удалось сохранить историю. Проверьте свободное место в браузере.",
+      true,
+    ),
+  );
+  return saving;
+}
+async function api(path, options = {}) {
+  const r = await fetch("/api/" + path, {
+    credentials: "same-origin",
+    ...options,
+    headers: { "Content-Type": "application/json", ...options.headers },
+  });
+  let d;
+  try {
+    d = await r.json();
+  } catch {
+    throw Error("Сервер временно недоступен");
+  }
+  if (!r.ok)
+    throw Object.assign(
+      Error(typeof d.detail === "string" ? d.detail : "Некорректный запрос"),
+      { status: r.status },
+    );
+  return d;
+}
+const post = (path, body) =>
+  api(path, { method: "POST", body: JSON.stringify(body) });
+let toastTimer;
+function toast(message, error = false) {
+  const t = $("#toast");
+  t.textContent = message;
+  t.className = error ? "show error" : "show";
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => (t.className = ""), 4500);
+}
+function modal(title, html, setup) {
+  const d = $("#modal");
+  if (d.open) d.close();
+  d.innerHTML = `<div class="modal-head"><h2>${esc(title)}</h2>${button("Закрыть", "close", "icon-btn", "data-close")}</div>${html}`;
+  $("[data-close]", d).onclick = () => d.close();
+  d.showModal();
+  setup?.(d);
+}
+$("#modal").addEventListener("click", (e) => {
+  if (e.target === $("#modal")) {
+    const r = e.target.getBoundingClientRect();
+    if (
+      e.clientX < r.left ||
+      e.clientX > r.right ||
+      e.clientY < r.top ||
+      e.clientY > r.bottom
+    )
+      e.target.close();
+  }
+});
+function safe(fn) {
+  return async (...args) => {
+    try {
+      return await fn(...args);
+    } catch (e) {
+      console.error(e);
+      toast(e.message || "Что-то пошло не так", true);
+    }
+  };
+}
+function avatar(peer, size = "") {
+  const p = typeof peer === "string" ? contact(peer) : peer;
+  const nick = typeof peer === "string" ? peer : p?.username;
+  const name = p?.name || nick || "?";
+  const hue = [...name].reduce((a, c) => a + c.charCodeAt(0), 0) % 5;
+  const img = p?.avatar_b64;
+  return `<span class="avatar color-${hue} ${size}">${img ? `<img src="data:image/jpeg;base64,${esc(img)}" alt="">` : esc(name[0]?.toUpperCase())}</span>`;
+}
+function contact(peer) {
+  return peer === S.profile?.username
+    ? S.profile
+    : peer?.startsWith("#")
+      ? {
+          username: peer,
+          name: S.vault.groups[peer.slice(1)]?.name || "Группа",
+        }
+      : S.vault?.contacts[peer];
+}
+const name = (peer) => contact(peer)?.name || peer;
+const time = (ts) =>
+  new Date(ts * 1000).toLocaleTimeString("ru", {
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+const preview = (m) =>
+  !m
+    ? "Начните разговор"
+    : m.type === "text"
+      ? m.text
+      : {
+          image: "Фотография",
+          gif: "GIF",
+          video: "Видео",
+          voice: "Голосовое сообщение",
+          file: m.filename || "Файл",
+        }[m.type] || "Сообщение";
+const messages = (peer) =>
+  S.vault.messages.filter((m) => m.peer === peer).sort((a, b) => a.ts - b.ts);
+function terms() {
+  modal(
+    "Ваше общение — ваши правила",
+    `<div class="terms"><p>CatChat — мессенджер Tele-phone для личного общения. Версия соглашения 1.1 от 03.12.2026.</p><h3>Аккаунт и безопасность</h3><p>Не менее 8 символов в пароле. Восстановления пароля нет: без него вы потеряете доступ к ключам. Не передавайте пароль другим людям.</p><h3>Что видит сервер</h3><p>Личные сообщения и вложения шифруются в вашем браузере по протоколу CatChat v3. Сервер видит отправителя, получателя, время, размер, открытый профиль и зашифрованную копию ключей. Хеш пароля и защищённые паролем ключи доступны в реестре. Используйте длинный уникальный пароль.</p><p>Истории и профили публичны и не шифруются. Истории показываются 24 часа, но могут храниться на сервере дольше. История чатов хранится зашифрованной в этом браузере; очистка данных браузера удалит её.</p><h3>Условия использования</h3><p>Не распространяйте незаконные материалы, спам или вредоносное ПО, не выдавайте себя за других, не используйте сервис для травли. Вы отвечаете за публикуемое содержимое.</p><p>Сервис предоставляется «как есть», без гарантии бесперебойной работы и доставки. Не используйте его как единственное хранилище важных данных. Права на содержимое остаются у вас. Права на название и код принадлежат Tele-phone; распространение без разрешения не допускается.</p><p>Удаление переписки действует только в вашем браузере. Компания может ограничить доступ при нарушениях и изменить условия, запросив повторное принятие. Несовершеннолетним необходимо согласие законного представителя.</p><p>Контакт: carhigfikolol@gmail.com. Исходный полный текст соглашения находится в main.py (build_terms_text).</p></div>`,
+  );
+}
+function auth(mode = "login") {
+  S.generation++;
+  S.profile = null;
+  S.ident = null;
+  S.vault = null;
+  S.peer = null;
+  app.className = "";
+  app.innerHTML = `<main class="auth-layout"><section class="auth-story"><a class="wordmark" href="/">${logo()} CatChat<span>●</span></a><div class="story-copy"><div class="eyebrow"><span class="live-dot"></span> МЕНЬШЕ ШУМА. БОЛЬШЕ БЛИЗОСТИ.</div><h1>Для тех,<br>кто <em>рядом.</em><br>Даже издалека.</h1><p>Делитесь моментами, говорите о важном<br>и просто будьте на связи. Это ваше место.</p><div class="illustration"><div class="orbit o1"></div><div class="orbit o2"></div><div class="cat-portrait">${logo()}</div><div class="float-note note-one">Ты как? <span>☀️</span><small>только что · ✓✓</small></div><div class="float-note note-two">Рядом. Всегда <span>♡</span></div><div class="spark s1">✳</div><div class="spark s2">✧</div></div></div><footer>${icon("shield")} Личное остаётся личным.<span>© 2026 CatChat</span></footer></section>
+  <section class="auth-panel"><div class="auth-top"><span>${S.config.transport === "local" ? "АВТОНОМНЫЙ СЕРВЕР" : "CATСHAT · MQTT"}</span><button id="auth-theme" class="icon-btn" aria-label="Сменить тему">${icon("sun")}</button></div><div class="auth-card"><div class="small-logo">${logo()}</div><div class="eyebrow">ВАШЕ ТИХОЕ МЕСТО В ИНТЕРНЕТЕ</div><h2>${mode === "register" ? "Давайте знакомиться." : "С возвращением."}</h2><p class="muted">${mode === "register" ? "Самые тёплые разговоры начинаются с «привет»." : "Ваши люди уже где-то рядом."}</p><div class="auth-tabs"><button data-mode="login" class="${mode === "login" ? "active" : ""}">Вход</button><button data-mode="register" class="${mode === "register" ? "active" : ""}">Регистрация</button></div>
+  <form id="auth-form">${mode === "register" ? '<label>Как вас называть<input name="name" maxlength="80" autocomplete="nickname" placeholder="Ваше имя" required></label>' : ""}<label>Имя пользователя<div class="input-wrap"><span>@</span><input name="username" minlength="3" maxlength="32" autocomplete="username" pattern="[a-z0-9]{3,32}" placeholder="username" required></div></label><label>Пароль<div class="input-wrap"><input name="password" type="password" minlength="${mode === "register" ? 8 : 1}" maxlength="256" autocomplete="${mode === "register" ? "new-password" : "current-password"}" placeholder="${mode === "register" ? "Не менее 8 символов" : "Ваш надёжный пароль"}" required><button type="button" id="reveal" class="reveal" aria-label="Показать пароль">◉</button></div></label>${mode === "register" ? '<label class="checkbox"><input name="terms" type="checkbox" required><span>Принимаю <button type="button" id="terms">условия использования</button></span></label>' : '<p class="password-note">Пароль открывает ваши ключи. Восстановить его нельзя.</p>'}<p class="form-error" id="auth-error" role="alert"></p><button type="submit" class="primary auth-submit">${mode === "register" ? "Создать аккаунт" : "Войти в CatChat"} <span>↗</span></button></form><div class="secure-note">${icon("lock")} Сквозное шифрование. Никакой рекламы.</div>${S.config.transport === "local" ? '<div class="mode-note">Отдельный веб-сервер: аккаунты и сообщения не связаны с MQTT-приложением.</div>' : ""}</div><footer class="auth-bottom"><button id="privacy">О конфиденциальности</button><span>Сделано для настоящего общения <b>✳</b></span></footer></section></main>`;
+  $$("[data-mode]").forEach((b) => (b.onclick = () => auth(b.dataset.mode)));
+  $("#privacy").onclick = terms;
+  $("#terms")?.addEventListener("click", terms);
+  $("#auth-theme").onclick = toggleTheme;
+  $("#reveal").onclick = () => {
+    const i = $("[name=password]");
+    i.type = i.type === "password" ? "text" : "password";
+  };
+  $("#auth-form").onsubmit = async (e) => {
+    e.preventDefault();
+    const f = new FormData(e.target),
+      b = $(".auth-submit"),
+      error = $("#auth-error");
+    error.textContent = "";
+    b.disabled = true;
+    b.innerHTML = '<span class="spinner"></span> Открываем ваше пространство…';
+    try {
+      if (!crypto.subtle)
+        throw Error("Для шифрования нужен HTTPS или localhost");
+      const username = f.get("username").trim();
+      if (!validNick(username))
+        throw Error("Логин: 3–32 строчные латинские буквы или цифры");
+      let profile, ident;
+      if (mode === "register") {
+        ({ profile, ident } = await C.createAccount(
+          username,
+          f.get("name").trim() || username,
+          f.get("password"),
+        ));
+        await post("register", profile);
+      } else {
+        profile = await api("profile/" + username);
+        ident = await C.unlock(profile, f.get("password"));
+      }
+      const challenge = await post("auth/challenge", { username });
+      await post("auth/verify", {
+        challenge: challenge.challenge,
+        signature: await C.sign(
+          ident,
+          C.bytes("CatChat Web login|" + challenge.challenge),
+        ),
+      });
+      S.profile = profile;
+      S.ident = ident;
+      S.key = await C.vaultKey(ident);
+      const stored = await disk("readonly", username);
+      S.vault = stored
+        ? await C.unseal(S.key, stored)
+        : {
+            messages: [],
+            contacts: {},
+            peers: [],
+            groups: {},
+            stories: {},
+            cursor: 0,
+            outbox: [],
+            settings: { read: true, typing: true, notifications: false },
+          };
+      S.generation++;
+      S.peer = null;
+      S.filter = "";
+      S.tab = "all";
+      await save();
+      shell();
+      await status(true);
+      const retained = await api("retained");
+      for (const event of retained) await incoming(event);
+      poll(S.generation);
+    } catch (err) {
+      console.error(err);
+      error.textContent = err.message;
+      b.disabled = false;
+      b.innerHTML =
+        (mode === "register" ? "Создать аккаунт" : "Войти в CatChat") +
+        " <span>↗</span>";
+    }
+  };
+}
+function toggleTheme() {
+  document.documentElement.classList.toggle("light");
+  localStorage.setItem(
+    "catchat-theme",
+    document.documentElement.classList.contains("light") ? "light" : "dark",
+  );
+}
+if (localStorage.getItem("catchat-theme") === "light")
+  document.documentElement.classList.add("light");
+async function getProfile(nick, refresh = false) {
+  if (!refresh && S.vault.contacts[nick]) return S.vault.contacts[nick];
+  const profile = await api("profile/" + nick);
+  if (!(await C.verifyProfile(profile)))
+    throw Error("Неверная подпись профиля @" + nick);
+  const old = S.vault.contacts[nick];
+  if (
+    old &&
+    (old.sign_pub !== profile.sign_pub || old.enc_pub !== profile.enc_pub)
+  )
+    throw Error("Ключ @" + nick + " изменился. Обмен сообщениями остановлен.");
+  S.vault.contacts[nick] = profile;
+  await save();
+  return profile;
+}
+function shell() {
+  app.className = "messenger";
+  app.innerHTML = `<nav class="rail"><a href="#" class="rail-logo" aria-label="CatChat">${logo()}</a><div class="rail-links">${button("Сообщения", "chat", "rail-btn active", 'id="nav-chats"')}${button("Истории", "sun", "rail-btn", 'id="nav-stories"')}${button("Новая группа", "group", "rail-btn", 'id="nav-group"')}</div><div class="rail-bottom">${button("Настройки", "settings", "rail-btn", 'id="nav-settings"')}<button class="self-avatar" id="my-profile" aria-label="Мой профиль">${avatar(S.profile)}</button></div></nav><aside class="sidebar"><header class="sidebar-head"><div><h1>Сообщения<span id="chat-count"></span></h1><p id="network" class="${S.config.online ? "" : "offline"}">${S.config.online ? "В сети" : "Не в сети"}</p></div>${button("Новый чат", "plus", "new-chat", 'id="new-chat"')}</header><div class="search-box">${icon("search")}<input id="chat-search" placeholder="Поиск в чатах" aria-label="Поиск в чатах"><kbd>⌘ K</kbd></div><div class="story-strip" id="story-strip"></div><div class="list-tabs"><button class="active" data-tab="all">Все чаты <span id="total-count">0</span></button><button data-tab="unread">Непрочитанные <span id="unread-count">0</span></button></div><div class="chat-list" id="chat-list"></div><div class="sidebar-footer">${icon("lock")} Только вы и ваши собеседники <span>✧</span></div></aside><main class="conversation" id="conversation"></main>`;
+  $("#new-chat").onclick = newChat;
+  $("#nav-group").onclick = newGroup;
+  $("#nav-settings").onclick = settings;
+  $("#my-profile").onclick = settings;
+  $("#nav-stories").onclick = stories;
+  $("#nav-chats").onclick = () => {
+    S.peer = null;
+    app.classList.remove("chat-open");
+    renderConversation();
+  };
+  $(".rail-logo").onclick = (e) => {
+    e.preventDefault();
+    S.peer = null;
+    renderConversation();
+  };
+  $("#chat-search").oninput = (e) => {
+    S.filter = e.target.value;
+    renderList();
+  };
+  $$("[data-tab]").forEach(
+    (b) =>
+      (b.onclick = () => {
+        S.tab = b.dataset.tab;
+        $$("[data-tab]").forEach((x) => x.classList.toggle("active", x === b));
+        renderList();
+      }),
+  );
+  renderList();
+  renderStories();
+  renderConversation();
+}
+function renderList() {
+  if (!$("#chat-list") || !S.vault) return;
+  const peers = [...S.vault.peers].sort(
+    (a, b) => (messages(b).at(-1)?.ts || 0) - (messages(a).at(-1)?.ts || 0),
+  );
+  const unread = (peer) =>
+    messages(peer).filter((m) => m.from !== S.profile.username && !m.read)
+      .length;
+  const total = peers.reduce((n, p) => n + unread(p), 0);
+  $("#total-count").textContent = peers.length;
+  $("#unread-count").textContent = total;
+  $("#unread-count").hidden = !total;
+  $("#chat-count").textContent = peers.length ? " " + peers.length : "";
+  document.title = total ? `(${total}) CatChat` : "CatChat";
+  const filtered = peers.filter(
+    (p) =>
+      (name(p) + " " + p).toLowerCase().includes(S.filter.toLowerCase()) &&
+      (S.tab !== "unread" || unread(p)),
+  );
+  $("#chat-list").innerHTML =
+    filtered
+      .map((peer) => {
+        const m = messages(peer).at(-1),
+          n = unread(peer);
+        return `<button class="chat-item ${peer === S.peer ? "selected" : ""}" data-peer="${esc(peer)}">${avatar(peer)}<span class="chat-info"><span class="chat-top"><strong>${esc(name(peer))}</strong><time>${m ? time(m.ts) : ""}</time></span><span class="chat-bottom"><span>${m?.from === S.profile.username ? '<span class="ticks">✓✓</span> ' : ""}${esc(preview(m))}</span>${n ? `<b class="badge">${n}</b>` : ""}</span></span></button>`;
+      })
+      .join("") ||
+    `<div class="list-empty">${icon(S.filter ? "search" : "chat")}<h3>${S.filter ? "Ничего не найдено" : S.tab === "unread" ? "Всё прочитано" : "Здесь начнутся разговоры"}</h3><p>${S.filter ? "Попробуйте другое имя" : S.tab === "unread" ? "Можно выдохнуть и вернуться к своим делам." : "Найдите друга по @user и скажите «привет»."}</p>${!S.filter && S.tab !== "unread" ? '<button class="text-button" id="empty-new">Начать разговор ↗</button>' : ""}</div>`;
+  $$("[data-peer]", $("#chat-list")).forEach(
+    (b) => (b.onclick = () => openChat(b.dataset.peer)),
+  );
+  $("#empty-new")?.addEventListener("click", newChat);
+}
+function renderStories() {
+  if (!$("#story-strip")) return;
+  const active = Object.values(S.vault.stories).filter(
+    (s) =>
+      s.ts > Date.now() / 1000 - 86400 &&
+      s.author !== S.profile.username &&
+      S.vault.contacts[s.author],
+  );
+  $("#story-strip").innerHTML =
+    `<button class="story-add" id="add-story"><span>${icon("plus")}</span><small>Моя история</small></button>` +
+    active
+      .slice(0, 6)
+      .map(
+        (s) =>
+          `<button class="story-person" data-story="${esc(s.author)}">${avatar(s.author)}<small>${esc(name(s.author).split(" ")[0])}</small></button>`,
+      )
+      .join("");
+  $("#add-story").onclick = createStory;
+  $$("[data-story]").forEach(
+    (b) => (b.onclick = () => showStory(b.dataset.story)),
+  );
+}
+function newChat() {
+  modal(
+    "Начните с «привет»",
+    `<p class="muted">Введите точный @user вашего собеседника.</p><form id="find-form"><label>Имя пользователя<div class="input-wrap"><span>@</span><input name="nick" pattern="[a-z0-9]{3,32}" required autofocus placeholder="username"></div></label><p id="find-error" class="form-error"></p><button class="primary full">Найти пользователя ${icon("search")}</button></form><div id="find-result"></div>`,
+    (d) => {
+      $("#find-form", d).onsubmit = async (e) => {
+        e.preventDefault();
+        const b = $("button[type=submit]", d) || $(".primary", d);
+        b.disabled = true;
+        try {
+          const nick = new FormData(e.target)
+            .get("nick")
+            .trim()
+            .replace(/^@/, "");
+          if (nick === S.profile.username)
+            throw Error("Это вы! Попробуйте @user друга.");
+          const p = await getProfile(nick, true);
+          $("#find-result", d).innerHTML =
+            `<div class="person-result">${avatar(p)}<div><strong>${esc(p.name)}</strong><small>@${esc(nick)}</small></div><button class="primary" id="start-chat">Написать ↗</button></div>`;
+          $("#start-chat", d).onclick = () => {
+            if (!S.vault.peers.includes(nick)) S.vault.peers.push(nick);
+            save();
+            d.close();
+            openChat(nick);
+          };
+          $("#find-error", d).textContent = "";
+        } catch (err) {
+          $("#find-error", d).textContent = err.message;
+        } finally {
+          b.disabled = false;
+        }
+      };
+    },
+  );
+}
+async function openChat(peer) {
+  S.peer = peer;
+  S.reply = null;
+  app.classList.add("chat-open");
+  renderConversation();
+  renderList();
+  await markRead(peer);
+  if (!peer.startsWith("#"))
+    safe(async () => {
+      await getProfile(peer, true);
+      renderList();
+    })();
+}
+function renderConversation() {
+  const box = $("#conversation");
+  if (!box) return;
+  if (!S.peer) {
+    box.innerHTML = `<div class="welcome"><div class="welcome-art"><div class="welcome-orbit"></div><div class="welcome-cat">${logo()}</div><span class="welcome-star">✳</span><span class="welcome-heart">♡</span></div><span class="eyebrow">СВЯЗЬ, В КОТОРОЙ ЕСТЬ ТЕПЛО</span><h2>Хорошо, что вы здесь.</h2><p>Выберите разговор слева или начните новый.<br>Иногда одно «как ты?» меняет целый день.</p><button class="primary" id="welcome-new">Начать разговор ${icon("plus")}</button><div class="welcome-chips"><span>${icon("lock")} Шифрование</span><span>✧ Без рекламы</span><span>♡ Для своих</span></div></div><div class="conversation-footer"><span class="live-dot"></span> ВАШЕ ЛИЧНОЕ ПРОСТРАНСТВО <span>CATСHAT WEB · ${S.config.transport.toUpperCase()}</span></div>`;
+    $("#welcome-new").onclick = newChat;
+    return;
+  }
+  const peer = S.peer;
+  box.innerHTML = `<header class="conversation-head">${button("Назад", "arrow", "icon-btn back", 'id="back"')}<button class="contact-head" id="contact-head">${avatar(peer)}<span><strong>${esc(name(peer))}</strong><small id="peer-status">${statusText(peer)}</small></span></button><div class="head-actions">${button("Поиск в переписке", "search", "icon-btn", 'id="message-search"')}${button("О чате", "more", "icon-btn", 'id="chat-menu"')}</div></header><div class="chat-search-panel" hidden><input id="message-filter" placeholder="Найти сообщение…" aria-label="Найти сообщение">${button("Закрыть поиск", "close", "icon-btn", 'id="close-filter"')}</div><div class="message-area" id="message-area"><div class="encryption-banner">${icon("lock")} Этот разговор виден только его участникам.</div><div id="messages"></div></div><div id="reply-bar"></div><form class="composer" id="composer">${button("Прикрепить файл", "attach", "icon-btn", 'type="button" id="attach"')}<textarea id="draft" rows="1" maxlength="10000" placeholder="Сообщение…" aria-label="Сообщение"></textarea>${button("Эмодзи", "smile", "icon-btn", 'type="button" id="emoji"')}${button("Голосовое сообщение", "mic", "icon-btn", 'type="button" id="record"')}${button("Отправить", "send", "send-btn", 'type="submit" id="send"')}</form><div class="composer-hint">Enter — отправить <span>Shift + Enter — новая строка</span>${icon("lock")}</div><input type="file" id="attachment" hidden>`;
+  $("#back").onclick = () => {
+    S.peer = null;
+    app.classList.remove("chat-open");
+    renderConversation();
+    renderList();
+  };
+  $("#contact-head").onclick = () => peerInfo(peer);
+  $("#chat-menu").onclick = () => chatMenu(peer);
+  $("#message-search").onclick = () => {
+    $(".chat-search-panel").hidden = false;
+    $("#message-filter").focus();
+  };
+  $("#close-filter").onclick = () => {
+    $(".chat-search-panel").hidden = true;
+    $("#message-filter").value = "";
+    renderMessages();
+  };
+  $("#message-filter").oninput = () => renderMessages(false);
+  $("#attach").onclick = () => $("#attachment").click();
+  $("#attachment").onchange = safe(async (e) => {
+    const file = e.target.files[0];
+    if (file) await sendFile(file);
+    e.target.value = "";
+  });
+  $("#emoji").onclick = emojiPicker;
+  $("#record").onclick = safe(recordVoice);
+  $("#composer").onsubmit = safe(async (e) => {
+    e.preventDefault();
+    await sendText();
+  });
+  $("#draft").onkeydown = (e) => {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      safe(sendText)();
+    }
+  };
+  $("#draft").oninput = (e) => {
+    e.target.style.height = "auto";
+    e.target.style.height = Math.min(e.target.scrollHeight, 140) + "px";
+    sendTyping();
+  };
+  renderMessages();
+}
+function statusText(peer) {
+  return peer.startsWith("#")
+    ? `${S.vault.groups[peer.slice(1)]?.members.length || 0} участников`
+    : S.typing[peer] > Date.now()
+      ? "печатает…"
+      : S.online[peer]?.online && S.online[peer].ts > C.now() - 90
+        ? "в сети"
+        : "личный разговор";
+}
+const urls = new Map();
+function mediaURL(m) {
+  if (!urls.has(m.id)) {
+    const ext = m.filename?.split(".").at(-1)?.toLowerCase();
+    const mime =
+      {
+        jpg: "image/jpeg",
+        jpeg: "image/jpeg",
+        png: "image/png",
+        gif: "image/gif",
+        webp: "image/webp",
+        mp4: "video/mp4",
+        webm: m.type === "voice" ? "audio/webm" : "video/webm",
+        ogg: "audio/ogg",
+        m4a: "audio/mp4",
+        mp3: "audio/mpeg",
+      }[ext] || "application/octet-stream";
+    urls.set(
+      m.id,
+      URL.createObjectURL(new Blob([C.un64(m.data)], { type: mime })),
+    );
+  }
+  return urls.get(m.id);
+}
+function renderMessages(scroll = true) {
+  const root = $("#messages");
+  if (!root || !S.peer) return;
+  const filter = $("#message-filter")?.value.toLowerCase() || "";
+  let lastDay = "";
+  root.innerHTML =
+    messages(S.peer)
+      .filter(
+        (m) =>
+          !filter ||
+          (m.text || m.filename || "").toLowerCase().includes(filter),
+      )
+      .map((m) => {
+        const mine = m.from === S.profile.username,
+          day = new Date(m.ts * 1000).toLocaleDateString("ru", {
+            day: "numeric",
+            month: "long",
+          });
+        let label = "";
+        if (day !== lastDay) {
+          lastDay = day;
+          label = `<div class="day-label"><span>${esc(day)}</span></div>`;
+        }
+        let body = esc(m.text).replace(/\n/g, "<br>");
+        if (m.data) {
+          const url = mediaURL(m);
+          body =
+            m.type === "image" || m.type === "gif"
+              ? `<a href="${url}" target="_blank" rel="noopener"><img class="message-image" src="${url}" alt="${esc(m.filename || "Фотография")}" loading="lazy"></a>`
+              : m.type === "video"
+                ? `<video src="${url}" controls preload="metadata"></video>`
+                : m.type === "voice"
+                  ? `<audio src="${url}" controls preload="metadata"></audio>`
+                  : `<a class="file-card" href="${url}" download="${esc(m.filename || "file")}">${icon("download")}<span>${esc(m.filename || "Файл")}<small>${Math.ceil(C.un64(m.data).length / 1024)} КБ · Скачать</small></span></a>`;
+        }
+        return (
+          label +
+          `<div class="message-row ${mine ? "mine" : ""}" data-mid="${m.id}">${!mine && S.peer.startsWith("#") ? avatar(m.from, "tiny") : ""}<div class="bubble">${!mine && S.peer.startsWith("#") ? `<b class="sender-name">${esc(name(m.from))}</b>` : ""}${m.reply ? `<div class="reply-preview"><strong>${esc(name(m.reply.sender))}</strong><span>${esc(m.reply.preview)}</span></div>` : ""}${body}<div class="message-meta">${m.edited ? "изменено · " : ""}${time(m.ts)} ${mine ? `<span class="${m.status === "read" ? "read" : ""}">${m.failed ? "!" : m.status === "pending" ? "◷" : m.status === "sent" ? "✓" : "✓✓"}</span>` : ""}</div>${Object.keys(m.reactions || {}).length ? `<div class="reactions">${esc(Object.values(m.reactions).join(" "))}</div>` : ""}</div><button class="message-options" data-options="${m.id}" title="Действия с сообщением" aria-label="Действия с сообщением">${icon("more")}</button></div>`
+        );
+      })
+      .join("") ||
+    `<div class="conversation-empty"><span>✧</span><h3>${filter ? "Ничего не найдено" : "У каждого разговора есть начало."}</h3><p>${filter ? "Попробуйте другой запрос." : "Пусть этим началом будет ваше «привет»."}</p></div>`;
+  $$("[data-options]", root).forEach(
+    (b) => (b.onclick = () => messageMenu(b.dataset.options)),
+  );
+  if (scroll) {
+    const a = $("#message-area");
+    a.scrollTop = a.scrollHeight;
+  }
+}
+async function publish(kind, peer, data) {
+  return post("publish", {
+    kind,
+    peer,
+    payload: C.b64(C.bytes(JSON.stringify(data))),
+  });
+}
+async function status(online) {
+  if (!S.profile) return;
+  try {
+    await publish("status", S.profile.username, { online, ts: C.now() });
+  } catch {}
+}
+let lastTyping = 0;
+function sendTyping() {
+  if (
+    !S.vault.settings.typing ||
+    S.peer.startsWith("#") ||
+    Date.now() - lastTyping < 2500
+  )
+    return;
+  lastTyping = Date.now();
+  safe(async () =>
+    publish(
+      "typing",
+      S.peer,
+      await C.control(S.ident, S.profile.username, S.peer, "typing"),
+    ),
+  )();
+}
+async function sendText() {
+  const input = $("#draft"),
+    value = input.value.trim();
+  if (!value || S.busy) return;
+  const reply = S.reply;
+  input.value = "";
+  input.style.height = "auto";
+  S.reply = null;
+  renderReply();
+  try {
+    await sendMessage("text", { text: value, ...(reply ? { reply } : {}) });
+  } catch (e) {
+    input.value = value;
+    throw e;
+  }
+}
+async function sendFile(file) {
+  if (file.size > 600000)
+    throw Error("Максимальный размер вложения — 600 КБ (лимит CatChat).");
+  const ext = file.name.split(".").at(-1).toLowerCase();
+  const type =
+    ext === "gif"
+      ? "gif"
+      : file.type.startsWith("image/") && !["svg", "html"].includes(ext)
+        ? "image"
+        : file.type.startsWith("video/")
+          ? "video"
+          : "file";
+  await sendMessage(
+    type,
+    { filename: file.name },
+    new Uint8Array(await file.arrayBuffer()),
+  );
+}
+async function sendMessage(type, meta, data = new Uint8Array(), peer = S.peer) {
+  if (!peer) throw Error("Сначала выберите чат");
+  S.busy = true;
+  try {
+    const group = peer.startsWith("#") ? S.vault.groups[peer.slice(1)] : null;
+    if (group) meta = { ...meta, group: peer.slice(1) };
+    const recipients = group
+      ? group.members.filter((n) => n !== S.profile.username)
+      : [peer];
+    const mid = C.id();
+    const envs = [];
+    for (const nick of recipients) {
+      const p = await getProfile(nick);
+      envs.push({
+        peer: nick,
+        env: await C.encrypt(
+          S.ident,
+          S.profile.username,
+          nick,
+          p.enc_pub,
+          type,
+          C.frame(meta, data),
+          mid,
+        ),
+      });
+    }
+    const m = {
+      id: mid,
+      peer,
+      from: S.profile.username,
+      type,
+      text: meta.text || "",
+      filename: meta.filename,
+      data: data.length ? C.b64(data) : null,
+      ts: C.now(),
+      status: "pending",
+      read: true,
+      reactions: {},
+      reply: meta.reply,
+    };
+    S.vault.messages.push(m);
+    if (!S.vault.peers.includes(peer)) S.vault.peers.push(peer);
+    for (const item of envs) S.vault.outbox.push(item);
+    await save();
+    renderMessages();
+    renderList();
+    await flushOutbox();
+  } finally {
+    S.busy = false;
+  }
+}
+let flushing = false;
+async function flushOutbox() {
+  if (flushing || !S.vault) return;
+  flushing = true;
+  try {
+    for (const item of [...S.vault.outbox]) {
+      try {
+        await publish("inbox", item.peer, item.env);
+        const m = S.vault.messages.find((m) => m.id === item.env.id);
+        if (m) {
+          if (m.status === "pending") m.status = "sent";
+          m.failed = false;
+        }
+        S.vault.outbox = S.vault.outbox.filter((i) => i !== item);
+        await save();
+      } catch (e) {
+        const m = S.vault.messages.find((m) => m.id === item.env.id);
+        if (m) m.failed = true;
+        break;
+      }
+    }
+    renderMessages(false);
+  } finally {
+    flushing = false;
+  }
+}
+async function sendControl(type, meta, peer = S.peer) {
+  const group = peer.startsWith("#") ? S.vault.groups[peer.slice(1)] : null;
+  if (group) meta = { ...meta, group: peer.slice(1) };
+  const recipients = group
+    ? group.members.filter((n) => n !== S.profile.username)
+    : [peer];
+  for (const nick of recipients) {
+    const p = await getProfile(nick);
+    const env = await C.encrypt(
+      S.ident,
+      S.profile.username,
+      nick,
+      p.enc_pub,
+      type,
+      C.frame(meta),
+    );
+    S.vault.outbox.push({ peer: nick, env });
+  }
+  await save();
+  await flushOutbox();
+}
+async function ack(peer, ref, status) {
+  await publish(
+    "inbox",
+    peer,
+    await C.control(S.ident, S.profile.username, peer, "ack", ref, status),
+  );
+}
+async function markRead(peer) {
+  for (const m of messages(peer)) {
+    if (m.from !== S.profile.username && !m.read) {
+      m.read = true;
+      if (S.vault.settings.read) await ack(m.from, m.id, "read");
+    }
+  }
+  await save();
+  renderList();
+}
+async function incoming(event) {
+  const raw = C.un64(event.body);
+  const parts = event.topic.split("/");
+  const kind = parts[2],
+    nick = parts[3];
+  if (kind === "status") {
+    const s = JSON.parse(C.text.decode(raw));
+    S.online[nick] = s;
+    return;
+  }
+  if (kind === "stories") {
+    try {
+      let s, data;
+      if (raw[0] === 123) {
+        s = JSON.parse(C.text.decode(raw));
+        data = new Uint8Array();
+      } else {
+        ({ meta: s, data } = C.unframe(raw));
+      }
+      if (
+        !["text", "image", "video"].includes(s.kind) ||
+        s.author !== nick ||
+        s.ts < C.now() - 86400 ||
+        s.ts > C.now() + 300 ||
+        String(s.text).length > 120 ||
+        data.length > 850000
+      )
+        return;
+      const p =
+        nick === S.profile.username ? S.profile : await getProfile(nick);
+      const sigdata =
+        s.kind === "text"
+          ? ["CC3S", s.author, s.text, s.color, s.ts]
+          : [
+              "CC3S2",
+              s.author,
+              s.kind,
+              s.text || "",
+              s.color || "",
+              s.ts,
+              s.sha,
+            ];
+      if (s.kind !== "text" && (await digest(data)) !== s.sha) return;
+      if (await C.verify(p.sign_pub, s.sig, C.bytes(sigdata.join("|"))))
+        S.vault.stories[nick] = {
+          ...s,
+          ...(data.length ? { data: C.b64(data) } : {}),
+        };
+    } catch {}
+    return;
+  }
+  const env = JSON.parse(C.text.decode(raw));
+  if (env.to !== S.profile.username || !validNick(env.from)) return;
+  const p = await getProfile(env.from);
+  if (kind === "typing") {
+    if (
+      (await C.verify(p.sign_pub, env.sig, C.controlData(env))) &&
+      Math.abs(C.now() - env.ts) < 10
+    )
+      S.typing[env.from] = Date.now() + 4000;
+    return;
+  }
+  if (env.type === "ack") {
+    if (await C.verify(p.sign_pub, env.sig, C.controlData(env))) {
+      const m = S.vault.messages.find(
+        (m) => m.id === env.ref && m.from === S.profile.username,
+      );
+      if (
+        m &&
+        ["delivered", "read"].includes(env.status) &&
+        m.status !== "read"
+      )
+        m.status = env.status;
+    }
+    return;
+  }
+  if (
+    !/^[A-Za-z0-9]{8,64}$/.test(env.id) ||
+    !Number.isSafeInteger(env.ts) ||
+    env.ts < 0
+  )
+    return;
+  if (S.vault.messages.some((m) => m.id === env.id)) {
+    await ack(env.from, env.id, "delivered");
+    return;
+  }
+  const { meta, data } = await C.decrypt(S.ident, env, p.sign_pub);
+  let peer = env.from;
+  if (meta.group) {
+    peer = "#" + meta.group;
+    if (env.type === "group") {
+      const gid = meta.group;
+      const g = S.vault.groups[gid];
+      if (meta.action === "leave") {
+        if (g) {
+          g.members = g.members.filter((n) => n !== env.from);
+          if (g.owner === env.from) g.owner = [...g.members].sort()[0];
+        }
+      } else if (
+        (!g && meta.owner === env.from) ||
+        (g &&
+          g.owner === env.from &&
+          Number(meta.rev || 0) > Number(g.rev || 0))
+      ) {
+        if (
+          !Array.isArray(meta.members) ||
+          meta.members.length > 30 ||
+          !meta.members.includes(S.profile.username) ||
+          !meta.members.includes(env.from) ||
+          !meta.members.every(validNick)
+        )
+          return;
+        S.vault.groups[gid] = {
+          name: String(meta.name || "Группа").slice(0, 48),
+          owner: meta.owner,
+          members: meta.members,
+          rev: Number(meta.rev || 0),
+        };
+        if (!S.vault.peers.includes(peer)) S.vault.peers.push(peer);
+      }
+      await ack(env.from, env.id, "delivered");
+      return;
+    }
+    const g = S.vault.groups[meta.group];
+    if (
+      !g ||
+      !g.members.includes(env.from) ||
+      !g.members.includes(S.profile.username)
+    )
+      return;
+  }
+  if (["edit", "del", "react"].includes(env.type)) {
+    const m = S.vault.messages.find(
+      (m) => m.id === meta.ref && m.peer === peer,
+    );
+    if (m) {
+      if (env.type === "edit" && m.from === env.from && m.type === "text") {
+        m.text = String(meta.text).slice(0, 10000);
+        m.edited = true;
+      }
+      if (env.type === "del" && m.from === env.from)
+        S.vault.messages = S.vault.messages.filter((x) => x !== m);
+      if (env.type === "react") {
+        m.reactions ||= {};
+        if (
+          ["👍", "❤️", "😂", "😮", "😢", "🔥", "🙏", "👎"].includes(meta.emoji)
+        )
+          m.reactions[env.from] = meta.emoji;
+        else delete m.reactions[env.from];
+      }
+    }
+    await ack(env.from, env.id, "delivered");
+    return;
+  }
+  if (
+    !["text", "file", "image", "gif", "video", "voice"].includes(env.type) ||
+    data.length > 600000
+  )
+    return;
+  const reply =
+    meta.reply &&
+    typeof meta.reply === "object" &&
+    typeof meta.reply.sender === "string"
+      ? {
+          id: String(meta.reply.id || "").slice(0, 64),
+          sender: meta.reply.sender.slice(0, 32),
+          preview: String(meta.reply.preview || "").slice(0, 120),
+        }
+      : null;
+  const m = {
+    id: env.id,
+    peer,
+    from: env.from,
+    type: env.type,
+    text: String(meta.text || "").slice(0, 10000),
+    filename: String(meta.filename || "file").slice(0, 160),
+    data: data.length ? C.b64(data) : null,
+    ts: env.ts,
+    status: "delivered",
+    read: S.peer === peer && !document.hidden,
+    reactions: {},
+    reply,
+  };
+  S.vault.messages.push(m);
+  if (!S.vault.peers.includes(peer)) S.vault.peers.push(peer);
+  await ack(
+    env.from,
+    env.id,
+    m.read && S.vault.settings.read ? "read" : "delivered",
+  );
+  if (
+    !m.read &&
+    S.vault.settings.notifications &&
+    Notification.permission === "granted"
+  )
+    new Notification(name(peer), {
+      body: "Новое зашифрованное сообщение",
+      icon: "/icon.png",
+    });
+}
+async function poll(generation) {
+  let cycles = 0;
+  while (S.vault && generation === S.generation) {
+    try {
+      const result = await api("events?after=" + S.vault.cursor);
+      if (generation !== S.generation) return;
+      for (const event of result.events) {
+        try {
+          await incoming(event);
+        } catch (e) {
+          if (e.status >= 500 || e instanceof TypeError) throw e;
+          console.warn("Rejected packet", e);
+          toast(
+            "Не удалось проверить входящее сообщение. Оно не отображено.",
+            true,
+          );
+        }
+        S.vault.cursor = event.id;
+      }
+      if (result.events.length) await save();
+      S.config.online = result.online;
+      const network = $("#network");
+      if (network) {
+        network.textContent = result.online ? "В сети" : "Не в сети";
+        network.classList.toggle("offline", !result.online);
+      }
+      if ($("#peer-status")) $("#peer-status").textContent = statusText(S.peer);
+      renderList();
+      renderStories();
+      const nearBottom =
+        !$("#message-area") ||
+        $("#message-area").scrollHeight -
+          $("#message-area").scrollTop -
+          $("#message-area").clientHeight <
+          150;
+      if (result.events.length) renderMessages(nearBottom);
+      if (cycles++ % 15 === 0) {
+        await status(true);
+        await flushOutbox();
+      }
+    } catch (e) {
+      if (generation !== S.generation) return;
+      if (e.status === 401) {
+        toast("Сессия истекла. Войдите ещё раз.", true);
+        await closeSession();
+        return;
+      }
+      S.config.online = false;
+      if ($("#network")) {
+        $("#network").textContent = "Не в сети";
+        $("#network").classList.add("offline");
+      }
+    }
+    await new Promise((r) => setTimeout(r, 1500));
+  }
+}
+function renderReply() {
+  const r = $("#reply-bar");
+  if (!r) return;
+  r.innerHTML = S.reply
+    ? `<div class="reply-draft"><span><strong>Ответ ${esc(name(S.reply.sender))}</strong><small>${esc(S.reply.preview)}</small></span>${button("Отменить ответ", "close", "icon-btn", 'id="cancel-reply"')}</div>`
+    : "";
+  $("#cancel-reply")?.addEventListener("click", () => {
+    S.reply = null;
+    renderReply();
+  });
+}
+function messageMenu(mid) {
+  const m = S.vault.messages.find((m) => m.id === mid);
+  if (!m) return;
+  const mine = m.from === S.profile.username;
+  modal(
+    "Сообщение",
+    `<div class="reaction-picker">${["👍", "❤️", "😂", "😮", "😢", "🔥", "🙏", "👎"].map((e) => `<button data-react="${e}">${e}</button>`).join("")}</div><div class="menu-list"><button id="reply-action">Ответить ↩</button>${m.type === "text" ? '<button id="copy-action">Скопировать текст</button>' : ""}${mine && m.type === "text" ? '<button id="edit-action">Изменить</button>' : ""}${m.failed ? '<button id="retry-action">Повторить отправку</button>' : ""}${mine ? '<button class="danger" id="delete-action">Удалить для всех</button>' : ""}</div>`,
+    (d) => {
+      $$("[data-react]", d).forEach(
+        (b) =>
+          (b.onclick = safe(async () => {
+            const emoji =
+              m.reactions[S.profile.username] === b.dataset.react
+                ? ""
+                : b.dataset.react;
+            await sendControl("react", { ref: mid, emoji });
+            if (emoji) m.reactions[S.profile.username] = emoji;
+            else delete m.reactions[S.profile.username];
+            await save();
+            renderMessages(false);
+            d.close();
+          })),
+      );
+      $("#reply-action", d).onclick = () => {
+        S.reply = {
+          id: mid,
+          sender: m.from,
+          preview: preview(m).slice(0, 120),
+        };
+        d.close();
+        renderReply();
+        $("#draft").focus();
+      };
+      $("#copy-action", d)?.addEventListener(
+        "click",
+        safe(async () => {
+          await navigator.clipboard.writeText(m.text);
+          d.close();
+          toast("Текст скопирован");
+        }),
+      );
+      $("#edit-action", d)?.addEventListener("click", () => {
+        d.close();
+        modal(
+          "Изменить сообщение",
+          `<form id="edit-form"><textarea name="text" maxlength="10000" required>${esc(m.text)}</textarea><button class="primary full">Сохранить</button></form>`,
+          (d) => {
+            $("#edit-form", d).onsubmit = safe(async (e) => {
+              e.preventDefault();
+              const value = new FormData(e.target).get("text").trim();
+              if (!value) return;
+              await sendControl("edit", { ref: mid, text: value });
+              m.text = value;
+              m.edited = true;
+              await save();
+              d.close();
+              renderMessages(false);
+              renderList();
+            });
+          },
+        );
+      });
+      $("#retry-action", d)?.addEventListener(
+        "click",
+        safe(async () => {
+          await flushOutbox();
+          d.close();
+        }),
+      );
+      $("#delete-action", d)?.addEventListener(
+        "click",
+        safe(async () => {
+          await sendControl("del", { ref: mid });
+          S.vault.messages = S.vault.messages.filter((x) => x.id !== mid);
+          await save();
+          renderMessages(false);
+          renderList();
+          d.close();
+        }),
+      );
+    },
+  );
+}
+function emojiPicker() {
+  modal(
+    "Добавьте немного эмоций",
+    `<div class="emoji-grid">${"😀 😃 😄 😁 😆 😅 😂 🙂 🙃 😉 😊 😇 🥰 😍 🤩 😘 😋 😛 🤗 🤔 🤫 😎 🥳 😏 😒 😔 😢 😭 😤 😡 😱 😴 🤯 🫶 👍 👎 👏 🙌 🤝 🙏 💪 ❤️ 🧡 💛 💚 💙 💜 🖤 🤍 🔥 ✨ 🌟 ☀️ 🌙 🌈 🍀 🌸 🌻 🐱 🐈 🐾 ☕ 🍕 🎂 🎉 🎁 💌"
+      .split(" ")
+      .map((e) => `<button>${e}</button>`)
+      .join("")}</div>`,
+    (d) => {
+      $$(".emoji-grid button", d).forEach(
+        (b) =>
+          (b.onclick = () => {
+            const input = $("#draft");
+            input.value += b.textContent;
+            d.close();
+            input.focus();
+          }),
+      );
+    },
+  );
+}
+async function recordVoice() {
+  if (S.recording) {
+    S.recording.recorder.stop();
+    return;
+  }
+  if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder)
+    throw Error(
+      "Этот браузер не поддерживает запись голоса. Используйте HTTPS и современный браузер.",
+    );
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  const recorder = new MediaRecorder(stream);
+  const chunks = [];
+  const peer = S.peer;
+  let bytes = 0;
+  const started = Date.now();
+  recorder.ondataavailable = (e) => {
+    if (e.data.size) {
+      chunks.push(e.data);
+      bytes += e.data.size;
+      if (bytes > 550000 && recorder.state === "recording") recorder.stop();
+    }
+  };
+  recorder.onstop = safe(async () => {
+    stream.getTracks().forEach((t) => t.stop());
+    clearTimeout(S.recording?.timer);
+    S.recording = null;
+    $("#record")?.classList.remove("recording");
+    const blob = new Blob(chunks, { type: recorder.mimeType });
+    if (blob.size > 600000)
+      throw Error(
+        "Запись превышает 600 КБ. Запишите более короткое сообщение.",
+      );
+    const ext = recorder.mimeType.includes("mp4")
+      ? "m4a"
+      : recorder.mimeType.includes("ogg")
+        ? "ogg"
+        : "webm";
+    await sendMessage(
+      "voice",
+      {
+        filename: "voice." + ext,
+        dur: Math.round((Date.now() - started) / 1000),
+      },
+      new Uint8Array(await blob.arrayBuffer()),
+      peer,
+    );
+  });
+  recorder.start(1000);
+  S.recording = {
+    recorder,
+    timer: setTimeout(() => {
+      if (recorder.state === "recording") recorder.stop();
+    }, 120000),
+  };
+  $("#record").classList.add("recording");
+  toast("Идёт запись. Нажмите микрофон ещё раз, чтобы отправить.");
+}
+function peerInfo(peer) {
+  if (peer.startsWith("#")) {
+    const g = S.vault.groups[peer.slice(1)];
+    modal(
+      g.name,
+      `<p class="muted">Группа · ${g.members.length} участников</p><div class="member-list">${g.members.map((n) => `<div>${avatar(n)}<span>${esc(name(n))}<small>@${esc(n)}${n === g.owner ? " · создатель" : ""}</small></span></div>`).join("")}</div>`,
+    );
+    return;
+  }
+  safe(async () => {
+    const p = await getProfile(peer, true);
+    const fp = await C.fingerprint(p);
+    modal(
+      "Профиль",
+      `<div class="profile-card">${avatar(p, "large")}<h2>${esc(p.name)}</h2><p>@${esc(peer)}</p><p>${esc(p.bio || "Иногда достаточно просто быть рядом.")}</p></div><div class="security-card">${icon("shield")}<div><strong>Ключ безопасности</strong><p>Сравните код с собеседником по другому каналу.</p><code>${fp}</code></div></div>`,
+    );
+  })();
+}
+function chatMenu(peer) {
+  modal(
+    "О разговоре",
+    `<div class="menu-list"><button id="show-peer">${peer.startsWith("#") ? "Участники группы" : "Профиль и ключ безопасности"}</button><button id="export-chat">Скачать историю (JSON, без шифрования)</button><button class="danger" id="clear-chat">Очистить историю в этом браузере</button><button class="danger" id="remove-chat">${peer.startsWith("#") ? "Покинуть группу" : "Удалить чат из списка"}</button></div>`,
+    (d) => {
+      $("#show-peer", d).onclick = () => peerInfo(peer);
+      $("#export-chat", d).onclick = () =>
+        download(
+          "catchat-" + peer + ".json",
+          JSON.stringify(messages(peer), null, 2),
+          "application/json",
+        );
+      $("#clear-chat", d).onclick = safe(async () => {
+        if (
+          !confirm(
+            "Удалить историю только в этом браузере? Это нельзя отменить.",
+          )
+        )
+          return;
+        const ids = new Set(messages(peer).map((m) => m.id));
+        S.vault.messages = S.vault.messages.filter((m) => m.peer !== peer);
+        S.vault.outbox = S.vault.outbox.filter((o) => !ids.has(o.env.id));
+        await save();
+        d.close();
+        renderMessages();
+        renderList();
+      });
+      $("#remove-chat", d).onclick = safe(async () => {
+        if (!confirm("Удалить чат из списка?")) return;
+        if (peer.startsWith("#")) {
+          await sendControl("group", { action: "leave" });
+          delete S.vault.groups[peer.slice(1)];
+        }
+        S.vault.peers = S.vault.peers.filter((p) => p !== peer);
+        await save();
+        S.peer = null;
+        d.close();
+        app.classList.remove("chat-open");
+        renderList();
+        renderConversation();
+      });
+    },
+  );
+}
+function download(filename, data, type) {
+  const url = URL.createObjectURL(new Blob([data], { type }));
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+function settings() {
+  const p = S.profile;
+  modal(
+    "Ваше пространство",
+    `<form id="profile-form"><div class="profile-edit">${avatar(p, "large")}<div><strong>@${esc(p.username)}</strong><label class="text-button">Изменить фото<input type="file" id="avatar-file" accept="image/jpeg,image/png,image/webp" hidden></label></div></div><label>Имя<input name="name" value="${esc(p.name)}" maxlength="80" required></label><label>О себе<textarea name="bio" maxlength="300" placeholder="Пару слов о вас…">${esc(p.bio || "")}</textarea></label><button class="primary full">Сохранить профиль</button><p class="form-error" id="profile-error"></p></form><div class="settings-section"><h3>Как вам удобно</h3><label class="setting-row"><span>Отправлять отметки о прочтении</span><input id="read-setting" type="checkbox" ${S.vault.settings.read ? "checked" : ""}></label><label class="setting-row"><span>Показывать «печатает»</span><input id="typing-setting" type="checkbox" ${S.vault.settings.typing ? "checked" : ""}></label><label class="setting-row"><span>Уведомления в браузере</span><input id="notification-setting" type="checkbox" ${S.vault.settings.notifications ? "checked" : ""}></label><button class="setting-row" id="theme-setting"><span>Сменить светлую / тёмную тему</span>${icon("sun")}</button></div><div class="menu-list"><button id="backup">${icon("download")} Скачать зашифрованную копию</button><label class="import-label">Импортировать копию<input id="restore" type="file" accept=".json" hidden></label><button id="terms-setting">Конфиденциальность и условия</button><button id="logout" class="danger">${icon("logout")} Выйти из аккаунта</button></div><p class="tiny-note">CatChat 0.7.0 Web · ${esc(S.config.transport)}<br>Ключи открыты только в памяти вкладки. История зашифрована в этом браузере. При выходе она сохраняется.</p>`,
+    (d) => {
+      let avatarData = p.avatar_b64;
+      $("#avatar-file", d).onchange = safe(async (e) => {
+        const f = e.target.files[0];
+        if (!f) return;
+        if (f.size > 8e6) throw Error("Выберите изображение до 8 МБ");
+        const bitmap = await createImageBitmap(f);
+        const canvas = document.createElement("canvas");
+        canvas.width = canvas.height = 256;
+        const ctx = canvas.getContext("2d"),
+          side = Math.min(bitmap.width, bitmap.height);
+        ctx.drawImage(
+          bitmap,
+          (bitmap.width - side) / 2,
+          (bitmap.height - side) / 2,
+          side,
+          side,
+          0,
+          0,
+          256,
+          256,
+        );
+        avatarData = canvas.toDataURL("image/jpeg", 0.8).split(",")[1];
+        bitmap.close();
+        toast("Фото выбрано. Нажмите «Сохранить профиль».");
+      });
+      $("#profile-form", d).onsubmit = async (e) => {
+        e.preventDefault();
+        const b = $(".primary", d);
+        b.disabled = true;
+        try {
+          const f = new FormData(e.target);
+          const profile = await C.signProfile(
+            {
+              ...p,
+              name: f.get("name").trim() || p.username,
+              bio: f.get("bio").trim(),
+              ...(avatarData ? { avatar_b64: avatarData } : {}),
+              ts: C.now(),
+            },
+            S.ident,
+          );
+          await api("profile", {
+            method: "PUT",
+            body: JSON.stringify(profile),
+          });
+          S.profile = profile;
+          await save();
+          $("#my-profile").innerHTML = avatar(profile);
+          toast("Профиль обновлён");
+          d.close();
+        } catch (e) {
+          $("#profile-error", d).textContent = e.message;
+        } finally {
+          b.disabled = false;
+        }
+      };
+      $("#read-setting", d).onchange = (e) => {
+        S.vault.settings.read = e.target.checked;
+        save();
+      };
+      $("#typing-setting", d).onchange = (e) => {
+        S.vault.settings.typing = e.target.checked;
+        save();
+      };
+      $("#notification-setting", d).onchange = safe(async (e) => {
+        if (e.target.checked) {
+          if (!("Notification" in window))
+            throw Error("Уведомления не поддерживаются");
+          const result = await Notification.requestPermission();
+          if (result !== "granted") {
+            e.target.checked = false;
+            throw Error("Разрешите уведомления в настройках браузера");
+          }
+        }
+        S.vault.settings.notifications = e.target.checked;
+        await save();
+      });
+      $("#theme-setting", d).onclick = toggleTheme;
+      $("#terms-setting", d).onclick = terms;
+      $("#backup", d).onclick = safe(async () => {
+        const backup = {
+          format: "catchat-web-v1",
+          owner: S.profile.username,
+          vault: await C.seal(S.key, S.vault),
+        };
+        download(
+          "catchat-web-" + S.profile.username + ".json",
+          JSON.stringify(backup),
+          "application/json",
+        );
+        toast("Копия зашифрована ключом вашего аккаунта");
+      });
+      $("#restore", d).onchange = safe(async (e) => {
+        const f = e.target.files[0];
+        if (!f) return;
+        if (f.size > 50e6)
+          throw Error("Слишком большая копия (максимум 50 МБ)");
+        const backup = JSON.parse(await f.text());
+        if (
+          backup.format !== "catchat-web-v1" ||
+          backup.owner !== S.profile.username
+        )
+          throw Error(
+            "Копия принадлежит другому аккаунту или имеет другой формат",
+          );
+        const vault = await C.unseal(S.key, backup.vault);
+        if (
+          !Array.isArray(vault.messages) ||
+          !Array.isArray(vault.peers) ||
+          !vault.contacts ||
+          !vault.groups ||
+          !Array.isArray(vault.outbox)
+        )
+          throw Error("Повреждённая копия");
+        if (!confirm("Заменить историю в этом браузере данными из копии?"))
+          return;
+        S.vault = vault;
+        await save();
+        d.close();
+        S.peer = null;
+        shell();
+        toast("История восстановлена");
+      });
+      $("#logout", d).onclick = safe(async () => {
+        if (!confirm("Выйти? История останется зашифрованной в этом браузере."))
+          return;
+        await status(false);
+        await post("logout", {});
+        d.close();
+        await closeSession();
+      });
+    },
+  );
+}
+async function closeSession() {
+  S.generation++;
+  await saving.catch(() => {});
+  if (S.recording) {
+    S.recording.recorder.onstop = null;
+    S.recording.recorder.stream.getTracks().forEach((t) => t.stop());
+    S.recording.recorder.stop();
+    clearTimeout(S.recording.timer);
+    S.recording = null;
+  }
+  for (const url of urls.values()) URL.revokeObjectURL(url);
+  urls.clear();
+  S.key = null;
+  S.ident = null;
+  S.vault = null;
+  auth();
+}
+async function digest(data) {
+  return Array.from(
+    new Uint8Array(await crypto.subtle.digest("SHA-256", data)),
+    (x) => x.toString(16).padStart(2, "0"),
+  ).join("");
+}
+function createStory() {
+  modal(
+    "Один маленький момент",
+    `<p class="muted">Истории публичны и видны 24 часа. Не публикуйте секреты.</p><form id="story-form"><textarea name="text" maxlength="120" rows="4" placeholder="Что хорошего сегодня?"></textarea><label>Фото или видео до 850 КБ<input type="file" name="media" accept="image/jpeg,image/png,image/webp,video/mp4,video/webm"></label><label>Цвет истории<input type="color" name="color" value="#6b7e55"></label><button class="primary full">Поделиться моментом ↗</button></form>`,
+    (d) => {
+      $("#story-form", d).onsubmit = safe(async (e) => {
+        e.preventDefault();
+        const f = new FormData(e.target),
+          file = f.get("media");
+        const hasFile = file && file.size > 0;
+        if (!hasFile && !f.get("text").trim())
+          throw Error("Добавьте текст, фото или видео");
+        if (hasFile && file.size > 850000)
+          throw Error("Лимит истории — 850 КБ");
+        if (
+          hasFile &&
+          ![
+            "image/jpeg",
+            "image/png",
+            "image/webp",
+            "video/mp4",
+            "video/webm",
+          ].includes(file.type)
+        )
+          throw Error("Поддерживаются JPEG, PNG, WebP, MP4 и WebM");
+        const s = {
+          author: S.profile.username,
+          text: f.get("text"),
+          color: hasFile ? "" : f.get("color"),
+          time: time(C.now()),
+          ts: C.now(),
+          kind: hasFile
+            ? file.type.startsWith("image/")
+              ? "image"
+              : "video"
+            : "text",
+        };
+        let data = new Uint8Array(),
+          raw;
+        if (hasFile) {
+          data = new Uint8Array(await file.arrayBuffer());
+          s.ext = file.type.split("/")[1];
+          s.sha = await digest(data);
+          s.sig = await C.sign(
+            S.ident,
+            C.bytes(
+              ["CC3S2", s.author, s.kind, s.text, s.color, s.ts, s.sha].join(
+                "|",
+              ),
+            ),
+          );
+          raw = C.frame(s, data);
+        } else {
+          s.sig = await C.sign(
+            S.ident,
+            C.bytes(["CC3S", s.author, s.text, s.color, s.ts].join("|")),
+          );
+          raw = C.bytes(JSON.stringify(s));
+        }
+        await post("publish", {
+          kind: "stories",
+          peer: S.profile.username,
+          payload: C.b64(raw),
+        });
+        S.vault.stories[s.author] = {
+          ...s,
+          ...(hasFile ? { data: C.b64(data) } : {}),
+        };
+        await save();
+        d.close();
+        renderStories();
+        toast("Моментом поделились");
+      });
+    },
+  );
+}
+function stories() {
+  const active = Object.values(S.vault.stories).filter(
+    (s) =>
+      s.ts > C.now() - 86400 &&
+      (s.author === S.profile.username || S.vault.contacts[s.author]),
+  );
+  modal(
+    "Моменты ваших людей",
+    `<div class="menu-list"><button id="new-story">＋ Поделиться своим моментом</button>${active.map((s) => `<button data-view="${esc(s.author)}">${avatar(s.author)} ${esc(name(s.author))}<small>${time(s.ts)}</small></button>`).join("") || '<p class="muted">Пока тихо. Поделитесь первым моментом.</p>'}</div>`,
+    (d) => {
+      $("#new-story", d).onclick = createStory;
+      $$("[data-view]", d).forEach(
+        (b) => (b.onclick = () => showStory(b.dataset.view)),
+      );
+    },
+  );
+}
+function showStory(nick) {
+  const s = S.vault.stories[nick];
+  if (!s) return;
+  let media = "";
+  if (s.data) {
+    const url = mediaURL({
+      id: "story" + nick + s.ts,
+      data: s.data,
+      filename: "story." + (s.ext || "jpg"),
+      type: s.kind,
+    });
+    media =
+      s.kind === "video"
+        ? `<video src="${url}" controls playsinline></video>`
+        : `<img src="${url}" alt="История ${esc(name(nick))}">`;
+  }
+  modal(
+    name(nick),
+    `<div class="story-view" style="background:${/^#[0-9a-f]{6}$/i.test(s.color) ? s.color : "#526649"}"><div class="story-progress"></div>${media}<p>${esc(s.text)}</p><small>${time(s.ts)} · исчезнет через ${Math.max(1, Math.ceil((s.ts + 86400 - C.now()) / 3600))} ч.</small></div>`,
+  );
+}
+function newGroup() {
+  modal(
+    "Соберите своих",
+    `<p class="muted">До 30 участников. Введите @user через запятую.</p><form id="group-form"><label>Название<input name="name" maxlength="48" required placeholder="Например, наши выходные"></label><label>Участники<textarea name="members" required placeholder="alice, bob"></textarea></label><p id="group-error" class="form-error"></p><button class="primary full">Создать группу ${icon("group")}</button></form>`,
+    (d) => {
+      $("#group-form", d).onsubmit = async (e) => {
+        e.preventDefault();
+        const b = $(".primary", d);
+        b.disabled = true;
+        try {
+          const f = new FormData(e.target);
+          const members = [
+            ...new Set([
+              S.profile.username,
+              ...f
+                .get("members")
+                .split(/[,\s]+/)
+                .map((s) => s.replace(/^@/, "").trim())
+                .filter(Boolean),
+            ]),
+          ];
+          if (
+            members.length < 2 ||
+            members.length > 30 ||
+            !members.every(validNick)
+          )
+            throw Error("Укажите от 1 до 29 корректных @user");
+          for (const n of members)
+            if (n !== S.profile.username) await getProfile(n, true);
+          const gid = C.id();
+          const g = {
+            name: f.get("name").trim() || "Группа",
+            owner: S.profile.username,
+            members,
+            rev: 1,
+          };
+          S.vault.groups[gid] = g;
+          const peer = "#" + gid;
+          await sendControl("group", { action: "sync", ...g }, peer);
+          S.vault.peers.push(peer);
+          await save();
+          d.close();
+          openChat(peer);
+        } catch (e) {
+          $("#group-error", d).textContent = e.message;
+        } finally {
+          b.disabled = false;
+        }
+      };
+    },
+  );
+}
+window.addEventListener("keydown", (e) => {
+  if ((e.metaKey || e.ctrlKey) && e.key === "k") {
+    e.preventDefault();
+    $("#chat-search")?.focus();
+  }
+});
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && S.peer && S.vault) safe(() => markRead(S.peer))();
+});
+(async () => {
+  try {
+    S.config = await api("config");
+    auth();
+  } catch (e) {
+    app.innerHTML = `<div class="loading"><h1>Не удалось связаться с CatChat</h1><p>${esc(e.message)}</p><button id="reload" class="primary">Попробовать снова</button></div>`;
+    $("#reload").onclick = () => location.reload();
+  }
+})();
