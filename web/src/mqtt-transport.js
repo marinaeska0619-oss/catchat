@@ -66,7 +66,7 @@ export class MqttTransport {
       url.protocol !== "wss:" &&
       !(this.config.testOnly && local && url.protocol === "ws:")
     ) {
-      throw fail("Для MQTT требуется защищённый адрес wss://", 400);
+      throw fail("Требуется защищённое подключение к серверу", 400);
     }
     if (url.username || url.password)
       throw fail("Не указывайте пароль в URL брокера", 400);
@@ -147,7 +147,7 @@ export class MqttTransport {
       if (denied)
         this.rejectWaiters(
           fail(
-            "Брокер отклонил MQTT-логин или пароль. Проверьте настройки подключения.",
+            "Сервер отклонил подключение. Обратитесь к администратору CatChat.",
           ),
         );
     });
@@ -177,7 +177,7 @@ export class MqttTransport {
       await timeout(
         pending,
         16000,
-        "Нет соединения с MQTT. Проверьте интернет, адрес WSS, порт 8084 и путь /mqtt.",
+        "Не удалось подключиться к CatChat. Проверьте интернет или повторите попытку позже.",
       );
     } finally {
       this.waiters.delete(waiter);
@@ -200,7 +200,9 @@ export class MqttTransport {
       "Брокер не подтвердил подписку",
     );
     if (grants.some((g) => g.qos === 128))
-      throw fail("Нет прав на подписку MQTT. Проверьте ACL.");
+      throw fail(
+        "Сервер ограничил подключение. Обратитесь к администратору CatChat.",
+      );
   }
 
   peerTopics(nick) {
@@ -367,7 +369,7 @@ export class MqttTransport {
 
   async send(topic, raw, retain = false) {
     await this.ensureConnected();
-    if (raw.length > 1000000) throw fail("Слишком большой MQTT-пакет", 413);
+    if (raw.length > 1000000) throw fail("Слишком большой пакет данных", 413);
     await timeout(
       this.client.publishAsync(topic, raw, { qos: 1, retain }),
       10000,
@@ -504,7 +506,7 @@ export class MqttTransport {
       this.queue = this.queue.filter((event) => event.id > after);
       return { events: this.queue.slice(0, 150), online: this.online };
     }
-    throw fail("Неизвестная операция MQTT", 404);
+    throw fail("Неизвестная операция подключения", 404);
   }
 
   async stop() {

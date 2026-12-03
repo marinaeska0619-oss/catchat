@@ -110,6 +110,10 @@ try {
       expect(box.x + box.width).toBeLessThanOrEqual(page.viewportSize().width);
     }
     await expect(section.locator('a[href$=".idsig"]')).toHaveCount(0);
+    await expect(section.locator('a[href*="/releases/tag/"]')).toHaveCount(0);
+    await expect(section).not.toContainText("Скачивание с GitHub");
+    await expect(page.locator("#mqtt-settings")).toHaveCount(0);
+    await expect(page.locator("body")).not.toContainText(/MQTT/i);
   }
   await expect(pa).toHaveTitle("CatChat 0.9.1 — мессенджер");
   await expect(pa.locator("h1")).not.toContainText("издалека");
@@ -136,6 +140,8 @@ try {
   }
   await register(pa, alice, "Алиса");
   await register(pb, bob, "Боб");
+  for (const page of [pa, pb])
+    await expect(page.locator("body")).not.toContainText(/MQTT/i);
   await pa.screenshot({
     path: path.join(root, "web/.data/messenger-desktop.png"),
   });

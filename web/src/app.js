@@ -241,12 +241,11 @@ function auth(mode = "login") {
   S.peer = null;
   app.className = "";
   app.innerHTML = `<main class="auth-layout"><section class="auth-story"><a class="wordmark" href="/">${logo()} CatChat<span>●</span></a><div class="story-copy"><div class="eyebrow"><span class="live-dot"></span> СООБЩЕНИЯ. ФАЙЛЫ. ГРУППЫ.</div><h1>На связи.<br>Где бы вы<br>ни были.</h1><p>Общайтесь, делитесь новостями и планами.<br>CatChat — в браузере, на Android и Windows.</p><div class="illustration"><div class="orbit o1"></div><div class="orbit o2"></div><div class="cat-portrait">${logo()}</div><div class="float-note note-one">Файл отправлен <span>↗</span><small>только что · ✓✓</small></div><div class="float-note note-two">На связи <span>●</span></div><div class="spark s1">✳</div><div class="spark s2">✧</div></div></div><footer>${icon("shield")} Личное остаётся личным.<span>© 2026 CatChat</span></footer></section>
-  <section class="auth-panel"><div class="auth-top"><span>${S.config.transport === "local" ? "АВТОНОМНЫЙ СЕРВЕР" : "CATСHAT · MQTT"}</span><button id="auth-theme" class="icon-btn" aria-label="Сменить тему">${icon("sun")}</button></div><div class="auth-card"><div class="small-logo">${logo()}</div><div class="eyebrow">CATСHAT · ВЕБ-ВЕРСИЯ</div><h2>${mode === "register" ? "Создать аккаунт" : "Вход в CatChat"}</h2><p class="muted">${mode === "register" ? "Выберите имя пользователя и надёжный пароль." : "Войдите с аккаунтом CatChat."}</p><div class="auth-tabs"><button data-mode="login" class="${mode === "login" ? "active" : ""}">Вход</button><button data-mode="register" class="${mode === "register" ? "active" : ""}">Регистрация</button></div>
-  <form id="auth-form">${mode === "register" ? '<label>Как вас называть<input name="name" maxlength="80" autocomplete="nickname" placeholder="Ваше имя" required></label>' : ""}<label>Имя пользователя<div class="input-wrap"><span>@</span><input name="username" minlength="3" maxlength="32" autocomplete="username" pattern="[a-z0-9]{3,32}" placeholder="username" required></div></label><label>Пароль<div class="input-wrap"><input name="password" type="password" minlength="${mode === "register" ? 8 : 1}" maxlength="256" autocomplete="${mode === "register" ? "new-password" : "current-password"}" placeholder="${mode === "register" ? "Не менее 8 символов" : "Ваш надёжный пароль"}" required><button type="button" id="reveal" class="reveal" aria-label="Показать пароль">◉</button></div></label>${mode === "register" ? '<label class="checkbox"><input name="terms" type="checkbox" required><span>Принимаю <button type="button" id="terms">условия использования</button></span></label>' : '<p class="password-note">Пароль открывает ваши ключи. Восстановить его нельзя.</p>'}<p class="form-error" id="auth-error" role="alert"></p><button type="submit" class="primary auth-submit">${mode === "register" ? "Создать аккаунт" : "Войти в CatChat"} <span>↗</span></button></form><div class="secure-note">${icon("lock")} Сквозное шифрование. Никакой рекламы.</div>${directMqtt ? '<div class="mode-note">Подключение напрямую к MQTT. Совместимо с CatChat v3.<br><button type="button" class="text-button" id="mqtt-settings">Настройки подключения</button></div>' : ""}${S.config.transport === "local" ? '<div class="mode-note">Отдельный веб-сервер: аккаунты и сообщения не связаны с MQTT-приложением.</div>' : ""}<p id="admin-auth-note" class="mode-note" role="status" hidden></p>${downloadsHTML()}</div><footer class="auth-bottom"><button id="privacy">О конфиденциальности</button><span>Android · Windows · Web <b>✳</b></span></footer></section></main>`;
+  <section class="auth-panel"><div class="auth-top"><span>CATСHAT · WEB</span><button id="auth-theme" class="icon-btn" aria-label="Сменить тему">${icon("sun")}</button></div><div class="auth-card"><div class="small-logo">${logo()}</div><div class="eyebrow">CATСHAT · ВЕБ-ВЕРСИЯ</div><h2>${mode === "register" ? "Создать аккаунт" : "Вход в CatChat"}</h2><p class="muted">${mode === "register" ? "Выберите имя пользователя и надёжный пароль." : "Войдите с аккаунтом CatChat."}</p><div class="auth-tabs"><button data-mode="login" class="${mode === "login" ? "active" : ""}">Вход</button><button data-mode="register" class="${mode === "register" ? "active" : ""}">Регистрация</button></div>
+  <form id="auth-form">${mode === "register" ? '<label>Как вас называть<input name="name" maxlength="80" autocomplete="nickname" placeholder="Ваше имя" required></label>' : ""}<label>Имя пользователя<div class="input-wrap"><span>@</span><input name="username" minlength="3" maxlength="32" autocomplete="username" pattern="[a-z0-9]{3,32}" placeholder="username" required></div></label><label>Пароль<div class="input-wrap"><input name="password" type="password" minlength="${mode === "register" ? 8 : 1}" maxlength="256" autocomplete="${mode === "register" ? "new-password" : "current-password"}" placeholder="${mode === "register" ? "Не менее 8 символов" : "Ваш надёжный пароль"}" required><button type="button" id="reveal" class="reveal" aria-label="Показать пароль">◉</button></div></label>${mode === "register" ? '<label class="checkbox"><input name="terms" type="checkbox" required><span>Принимаю <button type="button" id="terms">условия использования</button></span></label>' : '<p class="password-note">Пароль открывает ваши ключи. Восстановить его нельзя.</p>'}<p class="form-error" id="auth-error" role="alert"></p><button type="submit" class="primary auth-submit">${mode === "register" ? "Создать аккаунт" : "Войти в CatChat"} <span>↗</span></button></form><div class="secure-note">${icon("lock")} Сквозное шифрование. Никакой рекламы.</div>${S.config.transport === "local" ? '<div class="mode-note">Отдельный веб-сервер: аккаунты и сообщения не связаны с приложениями Android и Windows.</div>' : ""}<p id="admin-auth-note" class="mode-note" role="status" hidden></p>${downloadsHTML()}</div><footer class="auth-bottom"><button id="privacy">О конфиденциальности</button><span>Android · Windows · Web <b>✳</b></span></footer></section></main>`;
   $$("[data-mode]").forEach((b) => (b.onclick = () => auth(b.dataset.mode)));
   updateAuthPolicy();
   $("#privacy").onclick = terms;
-  $("#mqtt-settings")?.addEventListener("click", mqttSettings);
   $("#terms")?.addEventListener("click", terms);
   $("#auth-theme").onclick = toggleTheme;
   $("#reveal").onclick = () => {
@@ -348,38 +347,6 @@ function auth(mode = "login") {
     }
   };
 }
-function mqttSettings() {
-  if (!directMqtt) return;
-  const config = directMqtt.config;
-  modal(
-    "Подключение MQTT",
-    `<p class="muted">Это доступ к брокеру, не пароль вашего аккаунта CatChat. В этой сборке клиентские MQTT-данные публичны. Изменения ниже действуют до обновления страницы.</p><form id="mqtt-form"><label>Адрес WSS<input name="url" type="url" value="${esc(config.url)}" required></label><label>MQTT-логин<input name="username" value="${esc(config.username)}" autocomplete="off"></label><label>MQTT-пароль<input name="password" type="password" value="${esc(config.password)}" autocomplete="off"></label><p class="form-error" id="mqtt-error"></p><button class="primary full">Проверить и подключиться</button></form>`,
-    (d) => {
-      $("#mqtt-form", d).onsubmit = async (e) => {
-        e.preventDefault();
-        const button = $(".primary", d);
-        button.disabled = true;
-        $("#mqtt-error", d).textContent = "";
-        try {
-          const f = new FormData(e.target);
-          await directMqtt.configure({
-            url: f.get("url").trim(),
-            username: f.get("username"),
-            password: f.get("password"),
-          });
-          await directMqtt.ensureConnected();
-          d.close();
-          toast("Соединение с MQTT установлено");
-        } catch (error) {
-          $("#mqtt-error", d).textContent = error.message;
-        } finally {
-          button.disabled = false;
-        }
-      };
-    },
-  );
-}
-
 function toggleTheme() {
   document.documentElement.classList.toggle("light");
   localStorage.setItem(
@@ -577,7 +544,7 @@ function renderConversation() {
   const box = $("#conversation");
   if (!box) return;
   if (!S.peer) {
-    box.innerHTML = `<div class="welcome"><div class="welcome-art"><div class="welcome-orbit"></div><div class="welcome-cat">${logo()}</div><span class="welcome-star">✳</span><span class="welcome-heart">♡</span></div><span class="eyebrow">СВЯЗЬ, В КОТОРОЙ ЕСТЬ ТЕПЛО</span><h2>Хорошо, что вы здесь.</h2><p>Выберите разговор слева или начните новый.<br>Иногда одно «как ты?» меняет целый день.</p><button class="primary" id="welcome-new">Начать разговор ${icon("plus")}</button><div class="welcome-chips"><span>${icon("lock")} Шифрование</span><span>✧ Без рекламы</span><span>♡ Для своих</span></div></div><div class="conversation-footer"><span class="live-dot"></span> ВАШЕ ЛИЧНОЕ ПРОСТРАНСТВО <span>CATСHAT WEB · ${S.config.transport.toUpperCase()}</span></div>`;
+    box.innerHTML = `<div class="welcome"><div class="welcome-art"><div class="welcome-orbit"></div><div class="welcome-cat">${logo()}</div><span class="welcome-star">✳</span><span class="welcome-heart">♡</span></div><span class="eyebrow">СВЯЗЬ, В КОТОРОЙ ЕСТЬ ТЕПЛО</span><h2>Хорошо, что вы здесь.</h2><p>Выберите разговор слева или начните новый.<br>Иногда одно «как ты?» меняет целый день.</p><button class="primary" id="welcome-new">Начать разговор ${icon("plus")}</button><div class="welcome-chips"><span>${icon("lock")} Шифрование</span><span>✧ Без рекламы</span><span>♡ Для своих</span></div></div><div class="conversation-footer"><span class="live-dot"></span> ВАШЕ ЛИЧНОЕ ПРОСТРАНСТВО <span>CATСHAT WEB</span></div>`;
     $("#welcome-new").onclick = newChat;
     return;
   }
@@ -1491,7 +1458,7 @@ function settings() {
   const p = S.profile;
   modal(
     "Настройки",
-    `<form id="profile-form"><div class="profile-edit">${avatar(p, "large")}<div><strong>@${esc(p.username)}</strong><label class="text-button">Изменить фото<input type="file" id="avatar-file" accept="image/jpeg,image/png,image/webp" hidden></label></div></div><label>Имя<input name="name" value="${esc(p.name)}" maxlength="80" required></label><label>О себе<textarea name="bio" maxlength="300" placeholder="Пару слов о вас…">${esc(p.bio || "")}</textarea></label><button class="primary full">Сохранить профиль</button><p class="form-error" id="profile-error"></p></form><div class="settings-section"><h3>Как вам удобно</h3><label class="setting-row"><span>Отправлять отметки о прочтении</span><input id="read-setting" type="checkbox" ${S.vault.settings.read ? "checked" : ""}></label><label class="setting-row"><span>Показывать «печатает»</span><input id="typing-setting" type="checkbox" ${S.vault.settings.typing ? "checked" : ""}></label><label class="setting-row"><span>Уведомления в браузере</span><input id="notification-setting" type="checkbox" ${S.vault.settings.notifications ? "checked" : ""}></label><button class="setting-row" id="theme-setting"><span>Сменить светлую / тёмную тему</span>${icon("sun")}</button><label class="setting-row"><span>Цвет оформления</span><select id="accent-setting"><option value="default">Зелёный</option><option value="blue">Синий</option><option value="violet">Фиолетовый</option><option value="orange">Оранжевый</option></select></label><label class="setting-row"><span>Логотип в цвет темы</span><input id="logo-tint-setting" type="checkbox"></label><button id="test-notification" class="setting-row">Проверить уведомления</button></div><div class="menu-list"><button id="backup">${icon("download")} Скачать зашифрованную копию</button><label class="import-label">Импортировать копию<input id="restore" type="file" accept=".json" hidden></label><button id="terms-setting">Конфиденциальность и условия</button><button id="logout" class="danger">${icon("logout")} Выйти из аккаунта</button></div>${downloadsHTML()}<p class="tiny-note"><button type="button" id="web-version">CatChat ${A.APP_VERSION} Web</button> · ${esc(S.config.transport)}<br>Ключи открыты только в памяти вкладки. История зашифрована в этом браузере. При выходе она сохраняется.</p>`,
+    `<form id="profile-form"><div class="profile-edit">${avatar(p, "large")}<div><strong>@${esc(p.username)}</strong><label class="text-button">Изменить фото<input type="file" id="avatar-file" accept="image/jpeg,image/png,image/webp" hidden></label></div></div><label>Имя<input name="name" value="${esc(p.name)}" maxlength="80" required></label><label>О себе<textarea name="bio" maxlength="300" placeholder="Пару слов о вас…">${esc(p.bio || "")}</textarea></label><button class="primary full">Сохранить профиль</button><p class="form-error" id="profile-error"></p></form><div class="settings-section"><h3>Как вам удобно</h3><label class="setting-row"><span>Отправлять отметки о прочтении</span><input id="read-setting" type="checkbox" ${S.vault.settings.read ? "checked" : ""}></label><label class="setting-row"><span>Показывать «печатает»</span><input id="typing-setting" type="checkbox" ${S.vault.settings.typing ? "checked" : ""}></label><label class="setting-row"><span>Уведомления в браузере</span><input id="notification-setting" type="checkbox" ${S.vault.settings.notifications ? "checked" : ""}></label><button class="setting-row" id="theme-setting"><span>Сменить светлую / тёмную тему</span>${icon("sun")}</button><label class="setting-row"><span>Цвет оформления</span><select id="accent-setting"><option value="default">Зелёный</option><option value="blue">Синий</option><option value="violet">Фиолетовый</option><option value="orange">Оранжевый</option></select></label><label class="setting-row"><span>Логотип в цвет темы</span><input id="logo-tint-setting" type="checkbox"></label><button id="test-notification" class="setting-row">Проверить уведомления</button></div><div class="menu-list"><button id="backup">${icon("download")} Скачать зашифрованную копию</button><label class="import-label">Импортировать копию<input id="restore" type="file" accept=".json" hidden></label><button id="terms-setting">Конфиденциальность и условия</button><button id="logout" class="danger">${icon("logout")} Выйти из аккаунта</button></div>${downloadsHTML()}<p class="tiny-note"><button type="button" id="web-version">CatChat ${A.APP_VERSION} Web</button><br>Ключи открыты только в памяти вкладки. История зашифрована в этом браузере. При выходе она сохраняется.</p>`,
     (d) => {
       let avatarData = p.avatar_b64;
       $("#avatar-file", d).onchange = safe(async (e) => {
@@ -1965,7 +1932,7 @@ function askAdminPassword() {
   );
 }
 async function openAdmin(password) {
-  if (!directMqtt) throw Error("Админ-панель доступна в MQTT-сборке");
+  if (!directMqtt) throw Error("Админ-панель доступна в основной веб-версии");
   const ident = await A.adminIdentity(password);
   S.generation++;
   await status(false);
