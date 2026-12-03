@@ -311,3 +311,38 @@ def test_all_reactions_python_javascript_crypto(app):
     for packet, expected in zip(reverse, meta):
         actual, data = app.unpack_frame(app.open_message_envelope(alice, packet, bob["sign_pub"]))
         assert actual == expected and data == b""
+
+
+def test_091_backup_is_still_accepted(app):
+    import subprocess
+    import sys
+    source = ROOT / "web/tests/reference_backup.py"
+    data = dataset(app)
+    data["messages"][0]["meta"] = "{}"  # SQLite representation in 0.9.1 files
+    old = json.loads(subprocess.check_output([sys.executable, str(source)], input=json.dumps(dict(
+        action="encode", data=data, files={}, password="password for tests")).encode(), cwd=ROOT))
+    data, files = app.read_backup(app.b64d(old["blob"]), "password for tests")
+    assert app.restore_backup(data, files, owner="owner") == 1
+    current_blob = app.make_backup("password for tests", "owner")
+    result = json.loads(subprocess.check_output([sys.executable, str(source)], input=json.dumps(dict(
+        action="decode", blob=app.b64e(current_blob), password="password for tests")).encode(), cwd=ROOT))
+    assert result["added"] == 1 and result["repeated"] == 0
+
+
+def test_build_restores_project_on_failure(tmp_path, monkeypatch):
+    spec = importlib.util.spec_from_file_location("native_build_test", ROOT / "build_native.py")
+    builder = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(builder)
+    monkeypatch.setattr(builder, "ROOT", tmp_path)
+    (tmp_path / "main.py").write_text('APP_VERSION="0.9.2"\n')
+    original = b'[project]\nversion="0.9.1"\n[tool.flet.app]\nexclude=["build"]\n'
+    (tmp_path / "pyproject.toml").write_bytes(original)
+    (tmp_path / "icon.png").write_bytes(b"test icon")
+    def fail(command):
+        assert command[0:3] == ["flet", "build", "apk"]
+        assert 'version = "0.9.2"' in (tmp_path / "pyproject.toml").read_text()
+        raise RuntimeError("simulated build failure")
+    monkeypatch.setattr(builder, "run_logged", fail)
+    with pytest.raises(RuntimeError):
+        builder.build("apk")
+    assert (tmp_path / "pyproject.toml").read_bytes() == original
