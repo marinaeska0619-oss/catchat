@@ -253,3 +253,61 @@ def test_build_metadata_matches_app_and_excludes_web():
     config = tomllib.loads(prepared)
     assert config["project"]["version"] == "0.9.2"
     assert {"web", "tests", "build", "native-dist"} <= set(config["tool"]["flet"]["app"]["exclude"])
+
+
+def node(script, data):
+    import subprocess
+    return json.loads(subprocess.check_output(["node", "--input-type=module", "-e", script],
+                                             input=json.dumps(data).encode(), cwd=ROOT))
+
+
+def test_current_web_backup_interop(app):
+    data = dataset(app)
+    data["messages"][0]["type"] = "file"
+    data["messages"][0]["file_path"] = "cache/private.txt"
+    data["messages"][0]["filename"] = "private.txt"
+    blob = node('''
+      import fs from 'node:fs';
+      import * as C from './web/src/crypto.js';
+      import * as H from './web/src/history-transfer.js';
+      const data=JSON.parse(fs.readFileSync(0,'utf8'));
+      console.log(JSON.stringify(C.b64(await H.encodeBackup(data,
+        {'private.txt':C.bytes('actual attachment')},'password for tests'))));
+    ''', data)
+    loaded, files = app.read_backup(app.b64d(blob), "password for tests")
+    assert app.restore_backup(loaded, files, owner="owner") == 1
+    native_blob = app.make_backup("password for tests", "owner")
+    merged = node('''
+      import fs from 'node:fs';
+      import * as C from './web/src/crypto.js';
+      import * as H from './web/src/history-transfer.js';
+      const raw=JSON.parse(fs.readFileSync(0,'utf8'));
+      const imported=await H.decodeBackup(C.un64(raw),'password for tests','owner');
+      const vault={messages:[],contacts:{},groups:{},peers:[],outbox:[],stories:{}};
+      const result=H.mergeHistory(vault,imported,'owner');
+      console.log(JSON.stringify({added:result.added,text:C.text.decode(C.un64(result.vault.messages[0].data))}));
+    ''', app.b64e(native_blob))
+    assert merged == dict(added=1, text="actual attachment")
+
+
+def test_all_reactions_python_javascript_crypto(app):
+    alice, bob = app.generate_identity(), app.generate_identity()
+    meta = [dict(ref="message00000000", emoji=e) for e in app.REACTIONS]
+    packets = [app.build_message_envelope(alice, "alice", "bob", bob["enc_pub"], f"reaction{i:08d}",
+                                          "react", app.pack_frame(m), 100)
+               for i, m in enumerate(meta)]
+    reverse = node('''
+      import fs from 'node:fs';
+      import * as C from './web/src/crypto.js';
+      const {alice,bob,packets,expected}=JSON.parse(fs.readFileSync(0,'utf8'));
+      const result=[];
+      for (let i=0;i<packets.length;i++) {
+        const {meta}=await C.decrypt(bob,packets[i],alice.sign_pub);
+        if (meta.emoji!==expected[i].emoji) throw Error('reaction mismatch');
+        result.push(await C.encrypt(bob,'bob','alice',alice.enc_pub,'react',C.frame(meta)));
+      }
+      console.log(JSON.stringify(result));
+    ''', dict(alice=alice, bob=bob, packets=packets, expected=meta))
+    for packet, expected in zip(reverse, meta):
+        actual, data = app.unpack_frame(app.open_message_envelope(alice, packet, bob["sign_pub"]))
+        assert actual == expected and data == b""

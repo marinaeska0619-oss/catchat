@@ -5,6 +5,7 @@ Flet/Flutter prerequisites are the same as .github/workflows/build.yml.
 Never put signing passwords or private keys in this file.
 """
 import ast
+from collections import deque
 import os
 from pathlib import Path
 import re
@@ -37,6 +38,22 @@ def project_for_build(text, version):
     return text
 
 
+def run_logged(command):
+    """Keep live output and surface actionable failures in Actions annotations."""
+    tail = deque(maxlen=70)
+    process = subprocess.Popen(command, cwd=ROOT, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
+    for line in process.stdout:
+        print(line, end="", flush=True)
+        tail.append(line.rstrip())
+    code = process.wait()
+    if code:
+        if os.getenv("GITHUB_ACTIONS") == "true":
+            message = "\n".join(tail)[-12000:]
+            print("::error title=Native build failed::" + message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
+        raise subprocess.CalledProcessError(code, command)
+
+
 def build(platform):
     version = app_version()
     project = ROOT / "pyproject.toml"
@@ -47,9 +64,8 @@ def build(platform):
         assets.mkdir(exist_ok=True)
         shutil.copyfile(ROOT / "icon.png", assets / "icon.png")
         major, minor, patch = map(int, version.split("."))
-        subprocess.run(["flet", "build", platform, "--verbose", "--no-rich-output", "--skip-flutter-doctor",
-                        "--build-version", version, "--build-number", str(major * 10000 + minor * 100 + patch)],
-                       cwd=ROOT, check=True)
+        run_logged(["flet", "build", platform, "--verbose", "--no-rich-output", "--skip-flutter-doctor",
+                    "--build-version", version, "--build-number", str(major * 10000 + minor * 100 + patch)])
     finally:
         project.write_bytes(original)
 
@@ -96,7 +112,7 @@ Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
 [Run]
 Filename: "{{app}}\\{executable.name}"; Description: "Launch CatChat"; Flags: nowait postinstall skipifsilent
 ''', encoding="utf-8-sig")
-    subprocess.run([compiler, str(script)], cwd=ROOT, check=True)
+    run_logged([compiler, str(script)])
 
 
 def main():
@@ -110,4 +126,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as exc:
+        if os.getenv("GITHUB_ACTIONS") == "true":
+            print("::error title=Native packaging failed::" + str(exc).replace("%", "%25").replace("\n", "%0A"))
+        raise
