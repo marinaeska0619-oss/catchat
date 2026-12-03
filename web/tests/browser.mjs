@@ -99,6 +99,7 @@ try {
         exact: true,
       });
       await expect(link).toBeVisible();
+      await expect(link).toContainText("1.0.0");
       await expect(link).toHaveAttribute(
         "href",
         `https://github.com/marinaeska0619-oss/catchat/releases/download/catchat-downloads-v1/${filename}`,
@@ -116,6 +117,14 @@ try {
     await expect(page.locator("body")).not.toContainText(/MQTT/i);
   }
   await expect(pa).toHaveTitle("CatChat 1.0.0 — мессенджер");
+  if (staticMode) {
+    const response = await pa.request.get("/version.json");
+    expect(response.ok()).toBe(true);
+    const info = await response.json();
+    expect(info.version).toBe("1.0.0");
+    expect(info.build).toMatch(/^[a-f0-9]{24}$/);
+    expect(await pa.evaluate(() => globalThis.CATCHAT_BUILD)).toEqual(info);
+  }
   await expect(pa.locator("h1")).not.toContainText("издалека");
   await checkDownloads(pa);
   fs.mkdirSync(path.join(root, "web/.data"), { recursive: true });

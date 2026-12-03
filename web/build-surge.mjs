@@ -3,6 +3,7 @@ import { readFile, mkdir, writeFile, copyFile, rm } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
+import { APP_VERSION } from "./src/admin-protocol.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const test = process.argv.includes("--test");
@@ -152,7 +153,7 @@ const buildID = createHash("sha256")
   .update(await readFile(path.join(here, "static/pwa-512.png")))
   .digest("hex")
   .slice(0, 24);
-const version = { build: buildID, version: "1.0.0-web.2" };
+const version = { build: buildID, version: APP_VERSION };
 await writeFile(path.join(output, "version.json"), JSON.stringify(version));
 await writeFile(
   path.join(output, "build-info.js"),
