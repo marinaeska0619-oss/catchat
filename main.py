@@ -1,5 +1,7 @@
 import flet as ft
 import base64
+import asyncio
+import math
 import hashlib
 import hmac
 import io
@@ -57,7 +59,11 @@ try:
     import flet_audio as fta
 except Exception:
     fta = None
-APP_VERSION = "0.7.0"
+try:  # разрешение на уведомления (Android 13+)
+    import flet_permission_handler as fph
+except Exception:
+    fph = None
+APP_VERSION = "0.9.2"
 
 #EMQX Cloud
 MQTT_HOST = os.getenv("CATCHAT_MQTT_HOST", "eebdf7ae.ala.asia-southeast1.emqxsl.com")
@@ -85,7 +91,10 @@ ST_PENDING, ST_SENT, ST_DELIVERED, ST_READ = 0, 1, 2, 3
 
 MSG_TYPES = ("text", "image", "file", "gif", "video", "voice")
 CONTROL_TYPES = ("edit", "del", "react", "group")  # служебные пакеты: правка/удаление/реакция/группа
-REACTIONS = ["👍", "❤️", "😂", "😮", "😢", "🔥", "🙏", "👎"]
+REACTIONS = ["👍", "❤️", "😂", "😮", "😢", "🔥", "🙏", "👎",
+             "🥰", "😍", "🤣", "😭", "🤔", "🤯", "😎", "🥳",
+             "👏", "🙌", "🤝", "💪", "🫶", "💯", "🎉", "✨",
+             "🤗", "😱", "😴", "🤩", "🥹", "😡", "🤦", "✅"]
 OUTBOX_RETRY = 60            # через сколько секунд повторять неподтверждённую отправку
 OUTBOX_MAX_AGE = 7 * 86400   # сколько дней пытаться доставить
 VOICE_MAX_SEC = 120
@@ -193,6 +202,7 @@ def t_inbox(nick): return f"{TOPIC_ROOT}/inbox/{nick}"
 def t_typing(nick): return f"{TOPIC_ROOT}/typing/{nick}"
 def t_status(nick): return f"{TOPIC_ROOT}/status/{nick}"
 def t_story(nick): return f"{TOPIC_ROOT}/stories/{nick}"
+T_ADMIN = f"{TOPIC_ROOT}/admin/config"  # подписанная админом конфигурация мессенджера (retained)
 
 def b64e(data: bytes) -> str:
     return base64.b64encode(data).decode("ascii")
@@ -328,6 +338,54 @@ def is_emoji_only(text, max_count=3):
     return 0 < count <= max_count
 
 
+def stage_chat_scroll(control, key=None):
+    """Queue a zero-duration jump in the SAME Flet update, including first mount.
+
+    Flet 0.28.3 auto_scroll always animates for one second. Its scroll_to method
+    calls update() immediately, so stage its identical wire command before mount.
+    """
+    control.auto_scroll = False
+    control._set_attr_json("method", {"n": "scroll_to", "i": uuid.uuid4().hex,
+                                    "p": {"offset": None if key else -1,
+                                          "key": key, "duration": 0}})
+
+
+def scroll_is_at_bottom(pixels, maximum, threshold=80):
+    return math.isfinite(pixels) and math.isfinite(maximum) and maximum - pixels <= threshold
+
+
+def chat_is_readable(state, view, app_state, peer):
+    return (state.get("screen") == "chat" and state.get("active_peer") == peer
+            and view.get("peer") == peer and view.get("at_bottom", True)
+            and app_state.get("fg", True))
+
+
+class AnimatedEmoji(ft.Container):
+    """Two local pulses only; Unicode text and protocol are unchanged."""
+    def __init__(self, content):
+        super().__init__(content=content, scale=1.0,
+                         animate_scale=ft.Animation(240, ft.AnimationCurve.EASE_IN_OUT))
+        self._alive = False
+
+    def did_mount(self):
+        self._alive = True
+        self.page.run_task(self._pulse)
+
+    def will_unmount(self):
+        self._alive = False
+
+    async def _pulse(self):
+        for scale in (1.12, 1.0, 1.12, 1.0):
+            await asyncio.sleep(0.26)
+            if not self._alive:
+                return
+            try:
+                self.scale = scale
+                self.update()
+            except (AssertionError, RuntimeError):
+                return  # chat has already been unmounted
+
+
 def msg_preview(m):
     t = m.get("type")
     if t == "image":
@@ -355,27 +413,270 @@ APP_DIR = os.path.dirname(os.path.abspath(__file__))
 ICON_PATH = os.path.join(APP_DIR, "icon.png")
 
 
+def find_icon_file():
+    """icon.png рядом с main.py, в assets/ или в текущей папке. None — если нигде нет (тогда берём копию из кода)."""
+    for p in (ICON_PATH, os.path.join(APP_DIR, "assets", "icon.png"), os.path.join(os.getcwd(), "icon.png"),
+              os.path.join(os.getcwd(), "assets", "icon.png")):
+        if os.path.isfile(p):
+            return p
+    return None
+
+
+def open_logo_source():
+    """PIL-картинка логотипа: icon.png, а если его нет — встроенная копия."""
+    p = find_icon_file()
+    if p:
+        try:
+            with Image.open(p) as im:
+                return im.convert("RGB")
+        except Exception:
+            traceback.print_exc()
+    return Image.open(io.BytesIO(base64.b64decode(LOGO_EMBEDDED_B64))).convert("RGB")
+
+
+def logo_source_mtime():
+    p = find_icon_file()
+    return os.path.getmtime(p) if p else 0
+
+
 @lru_cache(maxsize=8)
 def logo_b64(side=256):
-    """Логотип CatChat (icon.png рядом с main.py), уменьшенный под нужный размер, в base64. None — если файла нет."""
+    """Логотип CatChat, уменьшенный под нужный размер, в base64 (PNG)."""
     try:
-        with Image.open(ICON_PATH) as im:
-            im = im.convert("RGB")
-            im.thumbnail((side, side), Image.LANCZOS)
-            buf = io.BytesIO()
-            im.save(buf, "PNG", optimize=True)
-            return base64.b64encode(buf.getvalue()).decode("ascii")
+        im = open_logo_source()
+        im.thumbnail((side, side), Image.LANCZOS)
+        buf = io.BytesIO()
+        im.save(buf, "PNG", optimize=True)
+        return base64.b64encode(buf.getvalue()).decode("ascii")
     except Exception:
         return None
+
+
+# ---------------------------------------------------------------- логотип под тему
+LOGO_BASE_HUE = 268  # оттенок фиолетового в оригинальном icon.png
+
+
+def _hex_rgb(h):
+    h = h.lstrip("#")
+    return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
+
+
+def _hue_of(hex_color):
+    import colorsys
+    r, g, b = (c / 255 for c in _hex_rgb(hex_color))
+    return colorsys.rgb_to_hsv(r, g, b)[0] * 360
+
+
+def themed_logo_file(side=128, accent=None, light=False):
+    """Тот же логотип, перекрашенный под акцентный цвет темы; для светлой темы — светлый фон.
+    Готовые картинки кэшируются в CACHE_DIR (logo_<цвет>_<фон>_<размер>.png)."""
+    try:
+        tag = f"{(accent or 'orig').lstrip('#').lower()}_{'l' if light else 'd'}_{side}"
+        dst = os.path.join(CACHE_DIR, f"logo_{tag}.png")
+        if os.path.exists(dst) and os.path.getmtime(dst) >= logo_source_mtime():
+            return dst
+        from PIL import ImageDraw, ImageFilter
+        base = open_logo_source()
+        base.thumbnail((side, side), Image.LANCZOS)
+        shift = int(round((_hue_of(accent) - LOGO_BASE_HUE) % 360 / 360 * 255)) if accent else 0
+        accent = accent or "#8E6CEF"  # для светлого фона оригинала — лёгкий фиолетовый
+        h, sat, v = base.convert("HSV").split()
+        h = h.point(lambda x: (x + shift) % 256)
+        out = Image.merge("HSV", (h, sat, v)).convert("RGB")
+        if light:
+            # маска «фона»: заливка от углов по тёмным пикселям (котик-пузырь яркий, заливка в него не заходит)
+            mask = v.point(lambda x: 255 if x < 150 else 0).convert("L")
+            fill = Image.new("L", mask.size, 0)
+            for corner in ((0, 0), (side - 1, 0), (0, side - 1), (side - 1, side - 1)):
+                tmp = mask.copy()
+                ImageDraw.floodfill(tmp, corner, 128)
+                fill = Image.composite(Image.new("L", mask.size, 255), fill,
+                                       tmp.point(lambda x: 255 if x == 128 else 0))
+            k = max(3, (side // 28) | 1)  # «закрытие» маски: убираем тонкие светлые штрихи текстуры фона
+            fill = fill.filter(ImageFilter.MaxFilter(k)).filter(ImageFilter.MinFilter(k))
+            fill = fill.filter(ImageFilter.GaussianBlur(max(1, side // 128)))
+            ar, ag, ab = _hex_rgb(accent)
+            top = tuple(int(255 * 0.86 + c * 0.14) for c in (ar, ag, ab))
+            bottom = tuple(int(255 * 0.62 + c * 0.38) for c in (ar, ag, ab))
+            grad = Image.new("RGB", out.size)
+            gd = ImageDraw.Draw(grad)
+            for y in range(side):
+                k = y / max(1, side - 1)
+                gd.line([(0, y), (side, y)], fill=tuple(int(top[i] * (1 - k) + bottom[i] * k) for i in range(3)))
+            out = Image.composite(grad, out, fill)
+        out.save(dst, "PNG", optimize=True)
+        return dst
+    except Exception:
+        traceback.print_exc()
+        return None
+
+
+# ---------------------------------------------------------------- системные уведомления
+class SystemNotifier:
+    """Настоящие уведомления ОС (шторка Android, «тосты» Windows, Центр уведомлений macOS, notify-send).
+    Работают, пока процесс приложения жив (в т.ч. свёрнутым). Все вызовы — в фоновом потоке."""
+
+    CHANNEL = "catchat_messages"
+
+    def __init__(self, platform_name):
+        self.platform = platform_name
+        self.ctx = None
+        self.lock = threading.Lock()
+        self.ids = {}
+        self.failed = False
+
+    def _id(self, key):
+        if key not in self.ids:
+            self.ids[key] = 1000 + len(self.ids)
+        return self.ids[key]
+
+    def show(self, key, title, body, icon_path=None):
+        if self.failed:
+            return
+        threading.Thread(target=self._show_safe, args=(key, title, body, icon_path), daemon=True).start()
+
+    def cancel(self, key):
+        if self.platform != "android" or key not in self.ids or self.ctx is None:
+            return
+        threading.Thread(target=self._cancel_safe, args=(key,), daemon=True).start()
+
+    def _show_safe(self, key, title, body, icon_path):
+        with self.lock:
+            try:
+                if self.platform == "android":
+                    self._android(key, title, body, icon_path)
+                elif sys.platform.startswith("win"):
+                    self._windows(title, body, icon_path)
+                elif sys.platform == "darwin":
+                    subprocess.Popen(["osascript", "-e", "on run argv", "-e",
+                                      "display notification (item 2 of argv) with title (item 1 of argv)",
+                                      "-e", "end run", title, body])
+                elif sys.platform.startswith("linux"):
+                    args = ["notify-send", "-a", "CatChat"] + (["-i", icon_path] if icon_path else []) + [title, body]
+                    subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except Exception:
+                traceback.print_exc()
+
+    # --- Android: только классы android.* через pyjnius (свои Java-классы не нужны)
+    def _android_context(self):
+        if self.ctx is not None:
+            return self.ctx
+        from jnius import autoclass
+        ctx = None
+        try:
+            ctx = autoclass("android.app.ActivityThread").currentApplication()
+        except Exception:
+            pass
+        if ctx is None:
+            host = os.getenv("MAIN_ACTIVITY_HOST_CLASS_NAME")
+            if host:
+                ctx = autoclass(host).mActivity
+        self.ctx = ctx
+        return ctx
+
+    def _android(self, key, title, body, icon_path):
+        try:
+            from jnius import autoclass, cast
+        except Exception:
+            self.failed = True  # pyjnius не собран в APK — молча выключаемся
+            print("[notify] pyjnius недоступен — системные уведомления выключены")
+            return
+        ctx = self._android_context()
+        if ctx is None:
+            return
+        String = autoclass("java.lang.String")
+        sdk = autoclass("android.os.Build$VERSION").SDK_INT
+        nm = cast("android.app.NotificationManager", ctx.getSystemService(String("notification")))
+        Builder = autoclass("android.app.Notification$Builder")
+        if sdk >= 26:
+            channel = autoclass("android.app.NotificationChannel")(String(self.CHANNEL), String("Сообщения"), 4)
+            channel.enableVibration(True)
+            channel.setShowBadge(True)
+            nm.createNotificationChannel(channel)
+            b = Builder(ctx, String(self.CHANNEL))
+        else:
+            b = Builder(ctx)
+            b.setPriority(1)
+            b.setDefaults(-1)
+        try:  # монохромный значок для строки состояния (цветная иконка приложения там была бы белым квадратом)
+            small = autoclass("android.R$drawable").sym_action_chat
+        except Exception:
+            small = ctx.getApplicationInfo().icon
+        b.setSmallIcon(small)
+        try:
+            b.setColor(0xFF8E6CEF - (1 << 32))  # фиолетовый акцент значка (ARGB как знаковый int)
+        except Exception:
+            pass
+        b.setContentTitle(String(title))
+        b.setContentText(String(body))
+        b.setStyle(autoclass("android.app.Notification$BigTextStyle")().bigText(String(body)))
+        b.setAutoCancel(True)
+        b.setShowWhen(True)
+        b.setWhen(int(time.time() * 1000))
+        b.setCategory(String("msg"))
+        if icon_path and os.path.exists(icon_path):
+            try:
+                bmp = autoclass("android.graphics.BitmapFactory").decodeFile(String(icon_path))
+                if bmp is not None:
+                    b.setLargeIcon(bmp)
+            except Exception:
+                pass
+        try:  # тап по уведомлению — открыть приложение (существующую задачу)
+            intent = ctx.getPackageManager().getLaunchIntentForPackage(ctx.getPackageName())
+            if intent is not None:
+                intent.addFlags(0x00200000 | 0x20000000)  # RESET_TASK_IF_NEEDED | SINGLE_TOP
+                pi = autoclass("android.app.PendingIntent").getActivity(ctx, 0, intent, 0x04000000 | 0x08000000)
+                b.setContentIntent(pi)
+        except Exception:
+            traceback.print_exc()
+        nm.notify(self._id(key), b.build())
+
+    def _cancel_safe(self, key):
+        with self.lock:
+            try:
+                from jnius import autoclass, cast
+                String = autoclass("java.lang.String")
+                nm = cast("android.app.NotificationManager", self.ctx.getSystemService(String("notification")))
+                nm.cancel(self.ids[key])
+            except Exception:
+                pass
+
+    # --- Windows: «тост» через WinRT из PowerShell (без сторонних пакетов)
+    WIN_APP_ID = r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe"
+    WIN_PS = (
+        "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]"
+        " > $null; [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime]"
+        " > $null; $x = New-Object Windows.Data.Xml.Dom.XmlDocument; $x.LoadXml($env:CC_TOAST);"
+        " $t = New-Object Windows.UI.Notifications.ToastNotification $x;"
+        " [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($env:CC_APPID).Show($t)")
+
+    def _windows(self, title, body, icon_path):
+        from xml.sax.saxutils import escape, quoteattr
+        img = (f'<image placement="appLogoOverride" hint-crop="circle" src={quoteattr("file:///" + icon_path.replace(os.sep, "/"))}/>'
+               if icon_path else "")
+        xml = (f'<toast><visual><binding template="ToastGeneric"><text>{escape(title)}</text>'
+               f'<text>{escape(body)}</text>{img}</binding></visual>'
+               f'<audio src="ms-winsoundevent:Notification.IM"/></toast>')
+        env = dict(os.environ, CC_TOAST=xml, CC_APPID=self.WIN_APP_ID)
+        subprocess.Popen(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                          "-WindowStyle", "Hidden", "-Command", self.WIN_PS], env=env,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+
+@lru_cache(maxsize=32)
+def path_b64(path):
+    with open(path, "rb") as f:
+        return base64.b64encode(f.read()).decode("ascii")
 
 
 def windows_icon_path():
     """.ico для заголовка окна на Windows (Flet там принимает только .ico)."""
     try:
         dst = os.path.join(CACHE_DIR, "app_icon.ico")
-        if not os.path.exists(dst) or os.path.getmtime(dst) < os.path.getmtime(ICON_PATH):
-            with Image.open(ICON_PATH) as im:
-                im.convert("RGBA").save(dst, sizes=[(16, 16), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])
+        if not os.path.exists(dst) or os.path.getmtime(dst) < logo_source_mtime():
+            open_logo_source().convert("RGBA").save(dst, sizes=[(16, 16), (32, 32), (48, 48), (64, 64), (128, 128),
+                                                                (256, 256)])
         return dst
     except Exception:
         return None
@@ -476,7 +777,8 @@ def derive_key(password, rec, salt=None):
     salt = salt if salt is not None else b64d(rec["salt"])
     if rec.get("kdf") == "scrypt":
         n, r, p = int(rec["n"]), int(rec["r"]), int(rec["p"])
-        if not (2 ** 10 <= n <= 2 ** 17 and 1 <= r <= 16 and 1 <= p <= 4):  # защита от «бомбы» в чужом профиле
+        if not (2 ** 10 <= n <= 2 ** 17 and n & (n - 1) == 0 and 1 <= r <= 16 and 1 <= p <= 4
+                and n * r <= 524288 and n * p <= 131072):  # защита от «бомбы» в чужом профиле
             raise ValueError("bad scrypt params")
         return Scrypt(salt=salt, length=32, n=n, r=r, p=p).derive(password.encode("utf-8"))
     it = int(rec["iter"])
@@ -854,13 +1156,21 @@ class Store:
     def delete_message(self, msg_id):
         self.run("DELETE FROM messages WHERE id=?", (msg_id,))
 
-    def messages(self, peer, limit=300):
-        return [self._decode(m) for m in
-                self.all("SELECT * FROM (SELECT * FROM messages WHERE peer=? ORDER BY ts DESC LIMIT ?) ORDER BY ts",
-                         (peer, limit))]
+    def messages(self, peer, limit=300, before=None):
+        """Stable (ts, id) cursor; a legacy timestamp cursor is still accepted."""
+        where, args = "peer=?", [peer]
+        if isinstance(before, (tuple, list)) and len(before) == 2:
+            where += " AND (ts<? OR (ts=? AND id<?))"
+            args.extend([before[0], before[0], before[1]])
+        elif before is not None:
+            where += " AND ts<?"
+            args.append(before)
+        args.append(limit)
+        sql = f"SELECT * FROM messages WHERE {where} ORDER BY ts DESC, id DESC LIMIT ?"
+        return [self._decode(m) for m in self.all(f"SELECT * FROM ({sql}) ORDER BY ts, id", args)]
 
     def last_message(self, peer):
-        return self._decode(self.one("SELECT * FROM messages WHERE peer=? ORDER BY ts DESC LIMIT 1", (peer,)))
+        return self._decode(self.one("SELECT * FROM messages WHERE peer=? ORDER BY ts DESC, id DESC LIMIT 1", (peer,)))
 
     def raise_status(self, msg_id, status, sender=None):
         sql, args = "UPDATE messages SET status=? WHERE id=? AND status<?", [status, msg_id, status]
@@ -886,10 +1196,22 @@ class Store:
         return [r["file_path"] for r in rows]
 
     def clear_history(self, peer):
-        self.run("DELETE FROM messages WHERE peer=?", (peer,))
+        with self.lock, self.db:
+            ids = {r["id"] for r in self.db.execute("SELECT id FROM messages WHERE peer=?", (peer,))}
+            self.db.execute("DELETE FROM outbox WHERE id IN (SELECT id FROM messages WHERE peer=?)", (peer,))
+            # Pending edits/reactions also reference the deleted messages. Keep unrelated
+            # chats and group-leave/sync controls intact (they have no message ref).
+            for row in self.db.execute("SELECT id, to_nick, frame FROM outbox WHERE frame IS NOT NULL").fetchall():
+                try:
+                    meta, _ = unpack_frame(b64d(row["frame"]))
+                    if isinstance(meta, dict) and isinstance(meta.get("ref"), str) and meta["ref"] in ids:
+                        self.db.execute("DELETE FROM outbox WHERE id=? AND to_nick=?", (row["id"], row["to_nick"]))
+                except (ValueError, TypeError, struct.error):
+                    pass
+            self.db.execute("DELETE FROM messages WHERE peer=?", (peer,))
 
     def delete_chat(self, peer):
-        self.run("DELETE FROM messages WHERE peer=?", (peer,))
+        self.clear_history(peer)
         self.run("DELETE FROM chats WHERE peer=?", (peer,))
         if peer.startswith("#"):
             self.delete_group(peer[1:])
@@ -950,13 +1272,22 @@ def make_backup(password, owner):
     rels |= {c["avatar_path"] for c in data["contacts"] if c.get("avatar_path")}
     rels |= {g["path"] for g in data["gifs"]}
     buf = io.BytesIO()
+    raw_json = json.dumps(data, ensure_ascii=False).encode("utf-8")
+    if len(raw_json) > BACKUP_JSON_MAX or len(rels) >= BACKUP_ENTRY_MAX:
+        raise ValueError("Копия слишком большая")
+    expanded = len(raw_json)
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
-        z.writestr("data.json", json.dumps(data, ensure_ascii=False))
+        z.writestr("data.json", raw_json)
         for rel in sorted(rels):
             name = os.path.basename(rel or "")
             path = abs_path(rel)
-            if _SAFE_FILE_RE.fullmatch(name) and os.path.isfile(path):
+            if backup_cache_path(rel) and backup_safe_name(name) and os.path.isfile(path):
+                expanded += os.path.getsize(path)
+                if expanded > BACKUP_EXPANDED_MAX:
+                    raise ValueError("Копия слишком большая")
                 z.write(path, f"cache/{name}")
+    if len(buf.getbuffer()) > BACKUP_MAX_BYTES - 8192:
+        raise ValueError("Копия слишком большая")
     salt, nonce = os.urandom(16), os.urandom(12)
     rec = _kdf_params()
     key = derive_key(password, rec, salt)
@@ -965,55 +1296,168 @@ def make_backup(password, owner):
     return BACKUP_MAGIC + struct.pack(">I", len(header)) + header + ct
 
 
+BACKUP_MAX_BYTES = 50_000_000
+BACKUP_EXPANDED_MAX = 80_000_000
+BACKUP_JSON_MAX = 10_000_000
+BACKUP_ENTRY_MAX = 5000
+
+
+def backup_safe_name(name):
+    return isinstance(name, str) and name not in (".", "..") and _SAFE_FILE_RE.fullmatch(name) is not None
+
+
+def backup_cache_path(value):
+    if value is None or value == "":
+        return True
+    return (isinstance(value, str) and value.startswith(CACHE_REL + "/")
+            and backup_safe_name(value[len(CACHE_REL) + 1:]))
+
+
+def validate_backup(data, files, owner=None):
+    """Validate the ENTIRE import before any file/SQLite mutation. No historical signatures are implied."""
+    if (not isinstance(data, dict) or data.get("v") != 1 or not valid_nick(data.get("owner"))
+            or (owner is not None and data["owner"] != owner)):
+        raise ValueError("Копия другого аккаунта или неподдерживаемый формат")
+    if not isinstance(files, dict) or len(files) >= BACKUP_ENTRY_MAX:
+        raise ValueError("Слишком много вложений")
+    total = 0
+    for name, raw in files.items():
+        if not backup_safe_name(name) or not isinstance(raw, bytes):
+            raise ValueError("Небезопасное имя вложения")
+        total += len(raw)
+        if total > BACKUP_EXPANDED_MAX:
+            raise ValueError("Копия слишком большая")
+    def peer(value):
+        return valid_nick(value) or (isinstance(value, str) and value.startswith("#") and valid_msg_id(value[1:]))
+    def number(value):
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    def key(value):
+        try:
+            return isinstance(value, str) and len(base64.b64decode(value, validate=True)) == 32
+        except (ValueError, TypeError):
+            return False
+    def rows(section):
+        result = data.get(section, [])
+        if not isinstance(result, list) or len(result) > 100000 or not all(isinstance(r, dict) for r in result):
+            raise ValueError("Повреждённый раздел: " + section)
+        return result
+    for m in rows("messages"):
+        if (not valid_msg_id(m.get("id")) or not peer(m.get("peer"))
+                or not (valid_nick(m.get("sender")) or m.get("sender") == "~")
+                or m.get("type") not in (*MSG_TYPES, "service") or not number(m.get("ts"))
+                or m.get("status", 0) not in (0, 1, 2, 3) or m.get("is_read", 0) not in (0, 1)
+                or m.get("edited", 0) not in (0, 1) or not backup_cache_path(m.get("file_path"))):
+            raise ValueError("Повреждённое сообщение")
+        for field in ("text", "filename"):
+            if m.get(field) is not None and not isinstance(m[field], str):
+                raise ValueError("Повреждённый текст сообщения")
+        for field in ("meta", "reactions"):
+            value = m.get(field)
+            if value:
+                value = json.loads(value) if isinstance(value, str) else value
+                if not isinstance(value, dict):
+                    raise ValueError("Повреждённые данные сообщения")
+                if field == "reactions" and any(not valid_nick(who) or not isinstance(em, str) or len(em) > 32
+                                                for who, em in value.items()):
+                    raise ValueError("Повреждённые реакции")
+    for c in rows("chats"):
+        if not peer(c.get("peer")) or not number(c.get("created", 0)):
+            raise ValueError("Повреждённый чат")
+    for c in rows("contacts"):
+        if (not valid_nick(c.get("nick")) or not key(c.get("enc_pub")) or not key(c.get("sign_pub"))
+                or not backup_cache_path(c.get("avatar_path"))
+                or any(c.get(f) is not None and not isinstance(c[f], str) for f in ("name", "bio"))):
+            raise ValueError("Повреждённый контакт")
+    for g in rows("groups"):
+        members = json.loads(g["members"]) if isinstance(g.get("members"), str) else g.get("members")
+        if (not valid_msg_id(g.get("id")) or not valid_nick(g.get("owner"))
+                or not isinstance(g.get("name"), str) or not isinstance(members, list)
+                or len(members) > GROUP_MAX or not all(valid_nick(m) for m in members)
+                or not number(g.get("created", 0)) or not isinstance(g.get("rev", 0), int)):
+            raise ValueError("Повреждённая группа")
+    for g in rows("gifs"):
+        if not g.get("path") or not backup_cache_path(g["path"]) or not number(g.get("ts", 0)):
+            raise ValueError("Повреждённый GIF")
+
+
 def read_backup(blob, password):
-    """(data, {имя: bytes}). ValueError — не копия CatChat; InvalidTag — неверный пароль."""
-    if not blob.startswith(BACKUP_MAGIC):
-        raise ValueError("not a CatChat backup")
+    """Bounded, authenticated .ccbak; old scrypt/PBKDF2 copies stay compatible."""
     off = len(BACKUP_MAGIC)
+    if (not isinstance(blob, bytes) or len(blob) > BACKUP_MAX_BYTES or len(blob) < off + 4 + 16
+            or not blob.startswith(BACKUP_MAGIC)):
+        raise ValueError("not a CatChat backup or too large")
     (n,) = struct.unpack(">I", blob[off:off + 4])
+    if not 2 <= n <= 4096 or off + 4 + n + 16 > len(blob):
+        raise ValueError("bad backup header length")
     header_raw = blob[off + 4:off + 4 + n]
     header = json.loads(header_raw.decode("utf-8"))
+    if (not isinstance(header, dict) or len(b64d(header.get("salt", ""))) != 16
+            or len(b64d(header.get("nonce", ""))) != 12):
+        raise ValueError("bad backup salt/nonce")
     key = derive_key(password, header)
     plain = AESGCM(key).decrypt(b64d(header["nonce"]), blob[off + 4 + n:], BACKUP_MAGIC + header_raw)
     files = {}
     with zipfile.ZipFile(io.BytesIO(plain)) as z:
-        data = json.loads(z.read("data.json").decode("utf-8"))
-        for info in z.infolist():
+        entries = z.infolist()
+        if (len(entries) > BACKUP_ENTRY_MAX or len({e.filename for e in entries}) != len(entries)
+                or sum(e.file_size for e in entries) > BACKUP_EXPANDED_MAX):
+            raise ValueError("unsafe backup archive size/duplicates")
+        for info in entries:
             name = info.filename
-            if name.startswith("cache/") and _SAFE_FILE_RE.fullmatch(name[6:]) and info.file_size < 50_000_000:
-                files[name[6:]] = z.read(info)
+            if (info.file_size > BACKUP_MAX_BYTES or
+                    not (name == "data.json" or name.startswith("cache/") and backup_safe_name(name[6:]))):
+                raise ValueError("unsafe backup path/entry size")
+            if name == "data.json" and info.file_size > BACKUP_JSON_MAX:
+                raise ValueError("too much backup JSON")
+        data = json.loads(z.read("data.json").decode("utf-8"))
+        for info in entries:
+            if info.filename.startswith("cache/"):
+                files[info.filename[6:]] = z.read(info)
+    validate_backup(data, files)
     return data, files
 
 
-def restore_backup(data, files):
-    """Сливает копию с текущей базой (ничего не перезаписывает). Возвращает число добавленных сообщений."""
-    for name, raw in files.items():
-        if not os.path.exists(abs_path(f"{CACHE_REL}/{name}")):
-            cache_write(name, raw)
-    cols = ("id", "peer", "sender", "type", "text", "file_path", "filename", "ts", "status", "is_read", "meta",
-            "edited", "reactions")
-    added = 0
-    for m in data.get("messages") or []:
-        if not isinstance(m, dict) or not valid_msg_id(m.get("id")):
-            continue
-        row = [m.get(c) for c in cols]
-        cur = store.run(f"INSERT OR IGNORE INTO messages({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
-                        [x if x is not None else (0 if c in ("status", "is_read", "edited") else None)
-                         for c, x in zip(cols, row)])
-        added += cur.rowcount
-    for c in data.get("chats") or []:
-        store.run("INSERT OR IGNORE INTO chats(peer, created) VALUES (?, ?)", (c["peer"], c.get("created") or time.time()))
-    for c in data.get("contacts") or []:
-        if valid_nick(c.get("nick")) and not store.get_contact(c["nick"]) and c.get("enc_pub") and c.get("sign_pub"):
-            store.save_contact(c["nick"], c.get("name"), c["enc_pub"], c["sign_pub"], c.get("avatar_path"), c.get("bio"))
-    for g in data.get("groups") or []:
-        if not store.get_group(g.get("id", "")):
-            store.run("INSERT OR IGNORE INTO groups(id, name, owner, members, created, rev) VALUES (?, ?, ?, ?, ?, ?)",
-                      (g["id"], g["name"], g["owner"], g["members"], g.get("created") or time.time(), g.get("rev") or 0))
-    for g in data.get("gifs") or []:
-        store.run("INSERT OR IGNORE INTO gifs(path, ts) VALUES (?, ?)", (g["path"], g.get("ts") or time.time()))
+def restore_backup(data, files, owner=None):
+    """Merge IDs atomically; validate first, retain local messages and pinned keys."""
+    validate_backup(data, files, owner)
+    with store.lock:
+        for c in data.get("contacts", []):
+            old = store.get_contact(c["nick"])
+            if old and (old["enc_pub"] != c["enc_pub"] or old["sign_pub"] != c["sign_pub"]):
+                raise ValueError("Ключ контакта @" + c["nick"] + " отличается от сохранённого")
+        for name, raw in files.items():
+            target = abs_path(f"{CACHE_REL}/{name}")
+            # Existing cache names belong to local history; never overwrite them.
+            if not os.path.exists(target):
+                with open(target, "xb") as f:
+                    f.write(raw)
+        cols = ("id", "peer", "sender", "type", "text", "file_path", "filename", "ts", "status", "is_read", "meta",
+                "edited", "reactions")
+        added = 0
+        with store.db:
+            for m in data.get("messages", []):
+                row = []
+                for c in cols:
+                    value = m.get(c)
+                    if c in ("meta", "reactions") and isinstance(value, dict):
+                        value = json.dumps(value, ensure_ascii=False)
+                    row.append(value if value is not None else (0 if c in ("status", "is_read", "edited") else None))
+                cur = store.db.execute(f"INSERT OR IGNORE INTO messages({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})", row)
+                added += cur.rowcount
+                store.db.execute("INSERT OR IGNORE INTO chats(peer, created) VALUES (?, ?)", (m["peer"], m["ts"]))
+            for c in data.get("chats", []):
+                store.db.execute("INSERT OR IGNORE INTO chats(peer, created) VALUES (?, ?)", (c["peer"], c.get("created") or time.time()))
+            for c in data.get("contacts", []):
+                store.db.execute("INSERT OR IGNORE INTO contacts(nick, name, enc_pub, sign_pub, avatar_path, updated, bio) "
+                                 "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                                 (c["nick"], c.get("name"), c["enc_pub"], c["sign_pub"], c.get("avatar_path"), time.time(), c.get("bio")))
+            for g in data.get("groups", []):
+                members = g["members"] if isinstance(g["members"], str) else json.dumps(g["members"])
+                store.db.execute("INSERT OR IGNORE INTO groups(id, name, owner, members, created, rev) VALUES (?, ?, ?, ?, ?, ?)",
+                                 (g["id"], g["name"], g["owner"], members, g.get("created") or time.time(), g.get("rev") or 0))
+            for g in data.get("gifs", []):
+                store.db.execute("INSERT OR IGNORE INTO gifs(path, ts) VALUES (?, ?)", (g["path"], g.get("ts") or time.time()))
     return added
-
 
 # =====================================================================
 #  MQTT: клиенты и реестр ников (всё блокирующее — вызывать только из фоновых потоков!)
@@ -1080,6 +1524,108 @@ def fetch_profiles(nicks, timeout=8.0, quiet=1.2):
     except Exception:
         traceback.print_exc()
         return "ERROR"
+    finally:
+        try:
+            c.loop_stop()
+            c.disconnect()
+        except Exception:
+            pass
+
+
+# =====================================================================
+#  РЕЖИМ РАЗРАБОТЧИКА / АДМИН-ПАНЕЛЬ
+# =====================================================================
+# Вход: ник «admin» + пароль администратора (или 7 нажатий на версию в «О приложении»).
+# Пароля в коде нет: из него scrypt-ом выводится ключ подписи Ed25519, а в коде лежит только его
+# ОТКРЫТАЯ часть. Все команды админа (бан, техработы, объявления…) подписываются этим ключом,
+# и каждое приложение проверяет подпись — подделать команду без пароля нельзя.
+ADMIN_NICK = "admin"
+RESERVED_NICKS = {"admin", "administrator", "admins", "root", "catchat", "support", "moderator", "system",
+                  "official", "developer"}
+ADMIN_SALT = b"catchat-admin-v1"
+ADMIN_SIGN_PUB = "udflj+dtolRzi8A+7slzjicMHBQO/IkbE1cmhLeNEsA="
+RELEASES_URL = "https://github.com/marinaeska0619-oss/catchat/releases"
+ADMIN_DEFAULT_CFG = {"rev": 0, "maintenance": False, "maintenance_text": "", "registration_open": True,
+                     "min_version": "", "announce": None, "bans": {}}
+
+
+def admin_identity(password):
+    """Ключ админа из пароля. None — если пароль неверный (открытый ключ не совпал)."""
+    try:
+        seed = Scrypt(salt=ADMIN_SALT, length=32, n=2 ** 15, r=8, p=1).derive((password or "").encode("utf-8"))
+        pub = b64e(_pub_raw(ed25519.Ed25519PrivateKey.from_private_bytes(seed).public_key()))
+    except Exception:
+        return None
+    if not hmac.compare_digest(pub, ADMIN_SIGN_PUB):
+        return None
+    return {"sign_priv": b64e(seed), "sign_pub": pub}
+
+
+def admin_cfg_body(cfg):
+    return {k: v for k, v in cfg.items() if k != "sig"}
+
+
+def sign_admin_cfg(cfg, admin_ident):
+    cfg = dict(cfg)
+    cfg["type"] = "catchat-admin"
+    cfg["sig"] = sign_bytes(admin_ident, canonical(admin_cfg_body(cfg)))
+    return cfg
+
+
+def verify_admin_cfg(cfg):
+    return (isinstance(cfg, dict) and cfg.get("type") == "catchat-admin" and isinstance(cfg.get("rev"), int)
+            and isinstance(cfg.get("sig"), str)
+            and verify_bytes(ADMIN_SIGN_PUB, cfg["sig"], canonical(admin_cfg_body(cfg))))
+
+
+def normalize_admin_cfg(cfg):
+    out = dict(ADMIN_DEFAULT_CFG)
+    out.update({k: v for k, v in (cfg or {}).items() if k in ADMIN_DEFAULT_CFG or k in ("sig", "type", "ts")})
+    if not isinstance(out.get("bans"), dict):
+        out["bans"] = {}
+    if out.get("announce") is not None and not isinstance(out["announce"], dict):
+        out["announce"] = None
+    return out
+
+
+def version_tuple(v):
+    parts = []
+    for x in str(v or "").strip().split("."):
+        m = re.match(r"\d+", x)
+        parts.append(int(m.group()) if m else 0)
+    return tuple(parts + [0] * (3 - len(parts)))[:3] if parts else (0, 0, 0)
+
+
+def fetch_admin_cfg(timeout=4.0):
+    """Разово прочитать конфигурацию админа с брокера (для экрана входа). None — если её нет/нет связи."""
+    got = {}
+    done = threading.Event()
+
+    def on_connect(c, u, f, rc, p=None):
+        c.subscribe(T_ADMIN, 1)
+
+    def on_subscribe(c, u, mid, rc_list, p=None):
+        threading.Timer(1.2, done.set).start()  # retained приходит сразу; если нет за 1.2 с — его нет
+
+    def on_message(c, u, msg):
+        if msg.topic == T_ADMIN and msg.payload:
+            try:
+                cfg = json.loads(msg.payload.decode("utf-8"))
+                if verify_admin_cfg(cfg):
+                    got["cfg"] = cfg
+            except Exception:
+                pass
+        done.set()
+
+    c = new_client()
+    try:
+        c.on_connect, c.on_subscribe, c.on_message = on_connect, on_subscribe, on_message
+        c.connect(MQTT_HOST, MQTT_PORT, 10)
+        c.loop_start()
+        done.wait(timeout)
+        return got.get("cfg")
+    except Exception:
+        return None
     finally:
         try:
             c.loop_stop()
@@ -1266,12 +1812,14 @@ AVATAR_GRADIENTS = [("#FF8A65", "#E64A19"), ("#BA68C8", "#7B1FA2"), ("#4FC3F7", 
 DEFAULT_PREFS = {
     "notify": True,           # всплывающие уведомления о новых сообщениях
     "notify_preview": True,   # показывать текст сообщения в уведомлении
+    "notify_in_app": False,   # системное уведомление и тогда, когда приложение открыто (но открыт другой чат)
     "title_badge": True,      # число непрочитанных в заголовке окна (ПК)
     "enter_sends": True,      # Enter — отправить, Shift+Enter — новая строка (иначе Ctrl+Enter)
     "send_typing": True,      # показывать собеседнику «печатает…»
     "send_read": True,        # отправлять отметки о прочтении (синие галочки)
     "time_24h": True,
     "photo_quality": "standard",  # eco | standard | high
+    "animated_emoji": True,   # короткая локальная анимация, отключается в настройках
     "big_emoji": True,        # сообщение из 1–3 эмодзи — крупно
     "downloads_dir": None,
 }
@@ -1279,14 +1827,15 @@ PHOTO_QUALITY = {"eco": ("Экономия", 900, 70), "standard": ("Станд�
 BIO_MAX = 140
 
 DEFAULT_APPEARANCE = {"theme": "night", "accent": "blue", "wallpaper": "none", "wall_path": None,
-                      "wall_dim": 0.25, "wall_blur": 0, "wall_in_list": False, "font_size": 15}
+                      "wall_dim": 0.25, "wall_blur": 0, "wall_in_list": False, "font_size": 15,
+                      "logo_tint": False}  # logo_tint — перекрашивать логотип в акцентный цвет
 
 
 # =====================================================================
 #  ПРИЛОЖЕНИЕ
 # =====================================================================
 def main(page: ft.Page):
-    page.title = "CatChat"
+    page.title = f"CatChat {APP_VERSION}"
     page.padding = 0
     is_mobile = page.platform in (ft.PagePlatform.ANDROID, ft.PagePlatform.IOS, ft.PagePlatform.ANDROID_TV)
     is_desktop = (not page.web) and not is_mobile
@@ -1352,7 +1901,7 @@ def main(page: ft.Page):
 
     apply_theme()
     page.update()
-    print("[catchat] окно создано, строю интерфейс…")
+    print(f"[catchat] версия {APP_VERSION}: окно создано, строю интерфейс…")
 
     # ------------------------------------------------------------ состояние
     state: dict[str, Any] = {
@@ -1379,6 +1928,47 @@ def main(page: ft.Page):
         store.kv_set("device_id", device_id)
 
     ui: dict[str, Any] = {"net_dot": None, "net_label": None}
+
+    # ---- системные уведомления и «приложение на экране / свёрнуто»
+    notifier = None if page.web else SystemNotifier("android" if page.platform == ft.PagePlatform.ANDROID else "desktop")
+    app_state = {"fg": True}
+    pending_notes: dict[str, int] = {}
+    perm = {"ctrl": None, "asked": False}
+
+    def ask_notification_permission():
+        """Android 13+: спросить разрешение на уведомления (один раз за запуск)."""
+        if page.platform != ft.PagePlatform.ANDROID or fph is None or perm["asked"]:
+            return
+        perm["asked"] = True
+
+        def run():
+            try:
+                if perm["ctrl"] is None:
+                    perm["ctrl"] = fph.PermissionHandler()
+                    page.overlay.append(perm["ctrl"])
+                    safe_update()
+                st = perm["ctrl"].check_permission(fph.PermissionType.NOTIFICATION, wait_timeout=10)
+                if st != fph.PermissionStatus.GRANTED:
+                    perm["ctrl"].request_permission(fph.PermissionType.NOTIFICATION, wait_timeout=60)
+            except Exception:
+                traceback.print_exc()
+        threading.Thread(target=run, daemon=True).start()
+
+    def set_foreground(fg):
+        app_state["fg"] = fg
+        if fg and state.get("screen") == "chat" and state.get("active_peer"):
+            clear_notes(state["active_peer"])
+            page.run_thread(mark_chat_read, state["active_peer"])
+
+    def on_lifecycle(e):
+        st = getattr(e, "state", None)
+        if st in (ft.AppLifecycleState.RESUME, ft.AppLifecycleState.SHOW):
+            set_foreground(True)
+        elif st in (ft.AppLifecycleState.PAUSE, ft.AppLifecycleState.HIDE, ft.AppLifecycleState.INACTIVE,
+                    ft.AppLifecycleState.DETACH):
+            set_foreground(False)
+
+    page.on_app_lifecycle_state_change = on_lifecycle
     chat_view: dict[str, Any] = {"list": None, "peer": None, "ticks": {}, "status": None,
                                  "avatar_box": None, "name_lbl": None, "last_day": None}
     typing_until = {}
@@ -1404,14 +1994,97 @@ def main(page: ft.Page):
         def run():
             list_timer["t"] = None
             with render_lock:
-                if state["screen"] == "chats":
-                    render_chats_list()
+                on_list = state["screen"] == "chats"
+                in_side = state["screen"] == "chat" and is_wide() and layout["left"] is not None
+                if not (on_list or in_side):
+                    return
+                fn = ui.get("chats_refresh")
+                try:
+                    if fn:  # обновляем только содержимое списка (и колонку слева на ПК), экран не пересобираем
+                        fn()
+                        safe_update()
+                    elif on_list:
+                        render_chats_list()
+                except Exception:
+                    traceback.print_exc()
+                    if on_list:
+                        render_chats_list()
         t = list_timer["t"]
         if t is not None:
             t.cancel()
         list_timer["t"] = threading.Timer(0.35, run)
         list_timer["t"].daemon = True
         list_timer["t"].start()
+
+    # ------------------------------------------------------------ раскладка как в Telegram Desktop
+    # На широком окне ПК список чатов — узкая колонка слева, открытый чат — справа.
+    # На телефоне и в узком окне — как раньше: список и чат по очереди на весь экран.
+    layout: dict[str, Any] = {"left": None, "wide": None, "right": None, "root": None}
+
+    # Все экраны живут внутри одного AnimatedSwitcher: при переходах старый экран плавно гаснет,
+    # новый проявляется — вместо «моргания» от page.clean() + page.add().
+    stage = ft.AnimatedSwitcher(content=ft.Container(expand=True), duration=200, reverse_duration=140,
+                                transition=ft.AnimatedSwitcherTransition.FADE,
+                                switch_in_curve=ft.AnimationCurve.EASE_OUT_CUBIC,
+                                switch_out_curve=ft.AnimationCurve.EASE_IN, expand=True)
+
+    def begin_screen():
+        page.floating_action_button = None
+
+    def show_screen(ctrl):
+        if len(page.controls) != 1 or page.controls[0] is not stage:
+            page.controls[:] = [stage]
+        if ctrl is not layout["root"]:
+            layout["root"] = None if not getattr(ctrl, "data", None) == "two_pane" else ctrl
+        stage.content = ctrl
+        page.update()
+
+    def pane_mounted():
+        """Двухпанельный экран уже на месте — можно менять только правую часть, без пересборки."""
+        return (is_wide() and layout["root"] is not None and stage.content is layout["root"]
+                and layout["right"] is not None and ui.get("chats_refresh") is not None)
+    WIDE_MIN = 860
+
+    def is_wide():
+        w, h = page.width or 0, page.height or 0
+        if is_mobile:  # планшет / складной телефон: две панели, но не на телефоне в альбомной ориентации
+            return w >= 900 and h >= 560
+        return w >= WIDE_MIN
+
+    def left_width():
+        return int(min(440, max(320, (page.width or 1000) * 0.3)))
+
+    def two_pane(left, right):
+        left_box = ft.Container(content=left, width=left_width(), bgcolor=T["panel"])
+        layout["left"] = left_box
+        layout["right"] = ft.AnimatedSwitcher(content=right, duration=180, reverse_duration=120, expand=True,
+                                              transition=ft.AnimatedSwitcherTransition.FADE,
+                                              switch_in_curve=ft.AnimationCurve.EASE_OUT_CUBIC,
+                                              switch_out_curve=ft.AnimationCurve.EASE_IN)
+        root = ft.Row([left_box, ft.Container(width=1, bgcolor=T["divider"]), layout["right"]],
+                      spacing=0, expand=True, vertical_alignment=ft.CrossAxisAlignment.STRETCH, data="two_pane")
+        layout["root"] = root
+        return root
+
+    def swap_right(ctrl):
+        """ПК/планшет: открыть другой чат — меняется только правая панель, список слева остаётся на месте."""
+        layout["right"].content = ctrl
+        try:
+            ui["chats_refresh"]()  # подсветка выбранного чата, счётчики
+        except Exception:
+            traceback.print_exc()
+        page.update()
+
+    def on_resized(e):
+        wide = is_wide()
+        if layout["wide"] is None or wide == layout["wide"]:
+            return
+        if state["screen"] == "chats":
+            render_chats_list()
+        elif state["screen"] == "chat" and state["active_peer"]:
+            render_chat_room(state["active_peer"])
+
+    page.on_resized = on_resized
 
     # ------------------------------------------------------------ общие помощники
 
@@ -1431,13 +2104,14 @@ def main(page: ft.Page):
 
     def drop_from_overlay(ctrl, delay=0.8):
         def go():
-            ov = offstage_controls()
-            if ov is not None and ctrl in ov:
-                try:
-                    ov.remove(ctrl)
-                    safe_update()
-                except Exception:
-                    pass
+            with render_lock:  # снимаем контрол с оверлея только между перерисовками
+                ov = offstage_controls()
+                if ov is not None and ctrl in ov:
+                    try:
+                        ov.remove(ctrl)
+                        safe_update()
+                    except Exception:
+                        pass
         tm = threading.Timer(delay, go)
         tm.daemon = True
         tm.start()
@@ -1452,11 +2126,12 @@ def main(page: ft.Page):
             snacks.append(sb)
             while len(snacks) > 3:
                 drop_from_overlay(snacks.pop(0), delay=0)
-            try:
-                page.open(sb)
-            except AssertionError:  # гонка обновлений из двух потоков — повторяем один раз
-                time.sleep(0.05)
-                page.open(sb)
+            with render_lock:  # не даём снэкбару пересечься с перерисовкой из другого потока
+                try:
+                    page.open(sb)
+                except AssertionError:
+                    time.sleep(0.05)
+                    page.open(sb)
         except Exception:
             traceback.print_exc()
 
@@ -1470,7 +2145,8 @@ def main(page: ft.Page):
     def open_dialog(dlg):
         dlg.on_dismiss = lambda e, d=dlg: forget_dialog(d)
         dlg.bgcolor = T["panel"]
-        dlg.shape = ft.RoundedRectangleBorder(radius=20)
+        if dlg.shape is None:
+            dlg.shape = ft.RoundedRectangleBorder(radius=20)
         dialogs.append(dlg)
         page.open(dlg)
 
@@ -1556,14 +2232,26 @@ def main(page: ft.Page):
                                             visible=bool(online))], width=d, height=d)
 
     def app_logo(size=96, shadow=False):
-        """Логотип из icon.png; если файла нет — запасной вариант с котиком."""
+        """Логотип CatChat: icon.png рядом с программой, а если его нет — встроенная копия."""
         radius = int(size * 0.24)
-        b64 = logo_b64(256 if size > 64 else 128)
+        side = 256 if size > 64 else 128
+        # по умолчанию — оригинальные цвета icon.png (в светлой теме — на светлом фоне);
+        # «Логотип в цвет темы» в Оформлении перекрашивает котика в акцентный цвет
+        tint = T.get("accent") if appearance.get("logo_tint") else None
+        path = themed_logo_file(side, tint, not T.get("dark", True))
+        if path and not page.web:
+            src = {"src": path}
+        elif path:
+            src = {"src_base64": path_b64(path)}
+        else:
+            # даже без Pillow и без icon.png — встроенная копия логотипа (эмодзи больше не показываем)
+            src = {"src_base64": logo_b64(side) or "".join(LOGO_EMBEDDED_B64.split())}
         acc = T["accent"]
         sh = ft.BoxShadow(blur_radius=24, color=ft.Colors.with_opacity(0.45, acc), offset=ft.Offset(0, 8)) \
             if shadow else None
-        if b64:
-            return ft.Container(content=ft.Image(src_base64=b64, width=size, height=size, fit=ft.ImageFit.COVER),
+        if src:
+            return ft.Container(content=ft.Image(**src, width=size, height=size, fit=ft.ImageFit.COVER,
+                                                 gapless_playback=True),
                                 width=size, height=size, border_radius=radius, shadow=sh,
                                 clip_behavior=ft.ClipBehavior.ANTI_ALIAS)
         return ft.Container(content=ft.Text("🐱", size=int(size * 0.48)), width=size, height=size,
@@ -1643,7 +2331,8 @@ def main(page: ft.Page):
 
     def show_layer(body, bg_opacity=0.96):
         close_layer(update=False)
-        ctrl = ft.Container(content=body, left=0, top=0, right=0, bottom=0,
+        ctrl = ft.Container(content=body, left=0, top=0, right=0, bottom=0, opacity=0,
+                            animate_opacity=ft.Animation(180, ft.AnimationCurve.EASE_OUT),
                             bgcolor=ft.Colors.with_opacity(bg_opacity, "#000000"))
         fab = page.floating_action_button
         if fab is not None:
@@ -1652,6 +2341,15 @@ def main(page: ft.Page):
         layer["ctrl"] = ctrl
         page.overlay.append(ctrl)
         safe_update()
+
+        def fade_in():  # отдельным обновлением, чтобы Flutter успел нарисовать прозрачный кадр и проявил слой
+            with render_lock:
+                if layer["ctrl"] is ctrl:
+                    ctrl.opacity = 1
+                    safe_update()
+        tm = threading.Timer(0.04, fade_in)
+        tm.daemon = True
+        tm.start()
 
     def close_layer(update=True):
         ctrl = layer["ctrl"]
@@ -1730,7 +2428,7 @@ def main(page: ft.Page):
     # ------------------------------------------------------------ индикатор сети и статусы
 
     def update_net_indicator():
-        if ui["net_dot"] is None or state["screen"] != "chats":
+        if ui["net_dot"] is None or not (state["screen"] == "chats" or (state["screen"] == "chat" and is_wide())):
             return
         net = str(state["net"])
         ui["net_dot"].bgcolor = {"online": T["online"], "connecting": "#FFA726"}.get(net, T["danger"])
@@ -1754,7 +2452,9 @@ def main(page: ft.Page):
                 lbl.color = T["muted"]
             safe_update()
             return
-        if typing_until.get(peer, 0) > time.time():
+        if is_banned(peer):
+            lbl.value, lbl.color = "заблокирован администратором", T["danger"]
+        elif typing_until.get(peer, 0) > time.time():
             lbl.value, lbl.color = "печатает…", T["link"]
         elif state["peer_online"].get(peer):
             lbl.value, lbl.color = "в сети", T["online"]
@@ -1860,7 +2560,7 @@ def main(page: ft.Page):
                 return
             state["net"] = "online"
             topics = [(t_inbox(my_nick), 1), (t_typing(my_nick), 0), (t_story(my_nick), 0),
-                      (t_registry(my_nick), 1)]  # свой профиль — чтобы заметить подмену/удаление и восстановить
+                      (t_registry(my_nick), 1), (T_ADMIN, 1)]  # свой профиль — чтобы заметить подмену/удаление и восстановить
             for peer in set(store.chat_peers()) | {c["nick"] for c in store.contacts()}:
                 if valid_nick(peer):
                     topics += [(t_status(peer), 1), (t_story(peer), 0), (t_registry(peer), 1)]
@@ -1889,6 +2589,8 @@ def main(page: ft.Page):
             nick = topic.rsplit("/", 1)[-1]
             if topic == t_inbox(my_nick):
                 q.put(("inbox", msg.payload, 0))
+            elif topic == T_ADMIN:
+                q.put(("admin", msg.payload))
             elif topic == t_typing(my_nick):
                 q.put(("typing", msg.payload))
             elif topic.startswith(f"{TOPIC_ROOT}/status/"):
@@ -1950,6 +2652,8 @@ def main(page: ft.Page):
                     handle_story(item[1], item[2])
                 elif kind == "profile":
                     handle_profile(item[1], item[2])
+                elif kind == "admin":
+                    handle_admin_payload(item[1])
             except Exception:
                 traceback.print_exc()
 
@@ -2016,7 +2720,7 @@ def main(page: ft.Page):
     def heal_own_profile(payload):
         """Пароль брокера общий, поэтому кто угодно может стереть или подменить запись в реестре.
         Мы подписаны на свой профиль: если там пусто или чужой ключ — сразу публикуем свой заново."""
-        if state.get("deleting") or not state["user"] or not state["identity"]:
+        if state.get("deleting") or not state["user"] or not state["identity"] or is_banned(me()):
             return
         ok = False
         if payload:
@@ -2083,12 +2787,37 @@ def main(page: ft.Page):
 
     _GID_RE = re.compile(r"[a-f0-9]{16,32}")
 
-    def notify_incoming(peer, sender, msg):
-        if not prefs.get("notify", True):
+    def system_notify(peer, title, body, sender=None, force=False):
+        """Системное уведомление (шторка / «тост»). Внутри приложения полосок снизу больше не показываем."""
+        if notifier is None or not prefs.get("notify", True):
             return
-        body = msg_preview(msg)[:40] if prefs.get("notify_preview", True) else "новое сообщение"
-        who = f"{display_name(peer)} · {display_name(sender)}" if is_group(peer) else display_name(sender)
-        show_notify(f"💬 {who}: {body}")
+        if app_state["fg"] and not force:
+            if state["screen"] == "chat" and state["active_peer"] == peer:
+                return  # чат и так открыт перед глазами
+            if not prefs.get("notify_in_app", False):
+                return
+        n = pending_notes[peer] = pending_notes.get(peer, 0) + 1
+        if n > 1:
+            title = f"{title} ({n})"
+        icon = None
+        c = store.get_contact(sender) if sender and not is_group(sender) else None
+        if c and c.get("avatar_path") and os.path.exists(abs_path(c["avatar_path"])):
+            icon = abs_path(c["avatar_path"])
+        else:
+            icon = themed_logo_file(128, T.get("accent") if appearance.get("logo_tint") else None, False)
+        notifier.show(peer, title, body, icon)
+
+    def clear_notes(peer):
+        if pending_notes.pop(peer, None) and notifier is not None:
+            notifier.cancel(peer)
+
+    def notify_incoming(peer, sender, msg):
+        body = msg_preview(msg)[:120] if prefs.get("notify_preview", True) else "Новое сообщение"
+        if is_group(peer):
+            title, body = display_name(peer), f"{display_name(sender)}: {body}"
+        else:
+            title = display_name(sender)
+        system_notify(peer, title, body, sender)
 
     def rebuild_bubble(msg_id):
         """Перерисовывает один пузырь (после правки/реакции), не трогая остальной чат."""
@@ -2167,6 +2896,8 @@ def main(page: ft.Page):
         sender = env.get("from")
         if not valid_nick(sender) or sender == me():
             return
+        if is_banned(sender):
+            return  # заблокирован администратором — сообщения не принимаем
         contact = get_peer_keys(sender)
         if contact == "ERROR":
             q_now = state["queue"]
@@ -2255,8 +2986,8 @@ def main(page: ft.Page):
                 rebuild_bubble(ref)
                 if emoji in REACTIONS and target["sender"] == me() and not (
                         state["screen"] == "chat" and state["active_peer"] == peer):
-                    if prefs.get("notify", True):
-                        show_notify(f"{emoji} {display_name(sender)}: {msg_preview(target)[:30]}")
+                    system_notify(peer, display_name(sender),
+                                  f"{emoji} к сообщению «{msg_preview(target)[:40]}»", sender)
             return
 
         # --- обычное сообщение
@@ -2291,10 +3022,11 @@ def main(page: ft.Page):
             keep["group"] = gid
 
         is_open = state["screen"] == "chat" and state["active_peer"] == peer
+        is_read = chat_is_readable(state, chat_view, app_state, peer)
         new_chat = store.ensure_chat(peer)
         msg = {"id": msg_id, "peer": peer, "sender": sender, "type": mtype, "text": text,
                "file_path": file_path, "filename": filename, "ts": time.time(), "status": ST_SENT,
-               "is_read": 1 if is_open else 0, "meta": keep, "edited": 0, "reactions": {}}
+               "is_read": 1 if is_read else 0, "meta": keep, "edited": 0, "reactions": {}}
         store.add_message(msg)
         if new_chat and not gid:
             subscribe_peer(sender)
@@ -2302,8 +3034,11 @@ def main(page: ft.Page):
         send_ack(sender, msg_id, "delivered")
         if is_open and chat_view["list"] is not None:
             append_bubble(msg)
-            if prefs.get("send_read", True):
+            if is_read and prefs.get("send_read", True):
                 send_ack(sender, msg_id, "read")
+            if not is_read:
+                update_title()
+                notify_incoming(peer, sender, msg)
         else:
             notify_incoming(peer, sender, msg)
             refresh_chats_list()
@@ -2444,7 +3179,12 @@ def main(page: ft.Page):
     threading.Thread(target=outbox_loop, daemon=True).start()
 
     def send_outgoing(peer, mtype, text=None, filename=None, data=b"", meta=None):
+        if not is_group(peer) and is_banned(peer):
+            show_notify("Пользователь заблокирован администратором", error=True)
+            return False
         recipients = peer_recipients(peer)
+        if recipients and is_group(peer):
+            recipients = [r for r in recipients if not is_banned(r)]
         if recipients is None:
             show_notify("Ты больше не участник этой группы" if is_group(peer)
                         else "Нет ключей собеседника. Найди его заново через поиск.", error=True)
@@ -2706,6 +3446,8 @@ def main(page: ft.Page):
     def bubble_side_pad():
         """Сколько места оставить с противоположной стороны — пузырь не шире ~75% окна и не шире 560 px."""
         w = page.width or 420
+        if is_wide() and state["screen"] == "chat":
+            w -= left_width() + 1  # чат занимает только правую часть окна
         return int(max(48, w - 600, w * 0.22))
 
     def date_chip(ts):
@@ -2789,6 +3531,8 @@ def main(page: ft.Page):
             txt = m.get("text") or ""
             big = prefs.get("big_emoji", True) and is_emoji_only(txt)
             content_widget = ft.Text(txt, size=fs * 2.6 if big else fs, color=fg, selectable=True)
+            if big and prefs.get("animated_emoji", True):
+                content_widget = AnimatedEmoji(content_widget)
 
         top = []
         if is_group(m["peer"]) and not is_me:  # в группе подписываем автора входящих
@@ -2873,8 +3617,64 @@ def main(page: ft.Page):
         chat_view.setdefault("bubbles", {})[m["id"]] = wrap
         return wrap
 
+    # ------------------------------------------------------------ история чата порциями
+    # Раньше при открытии чата строились сразу 300 пузырей — на телефоне это заметная пауза.
+    # Теперь сначала HISTORY_PAGE последних, остальное — кнопкой «Показать ранние сообщения».
+    HISTORY_PAGE = 40
+
+    def older_button():
+        return ft.Container(
+            content=ft.Container(
+                content=ft.Row([ft.Icon(ft.Icons.HISTORY_ROUNDED, size=16, color="white"),
+                                ft.Text("Показать ранние сообщения", size=13, color="white")],
+                               spacing=6, tight=True),
+                bgcolor=ft.Colors.with_opacity(0.35, "black"), border_radius=14, ink=True,
+                padding=ft.padding.symmetric(horizontal=14, vertical=7), on_click=lambda e: load_older()),
+            alignment=ft.alignment.center, data="older", padding=ft.padding.only(bottom=4))
+
+    @locked
+    def load_older(count=HISTORY_PAGE, update=True):
+        """Подгрузить более ранние сообщения в начало открытого чата. True — если что-то добавилось."""
+        lst, peer = chat_view.get("list"), chat_view.get("peer")
+        if lst is None or state["screen"] != "chat" or chat_view.get("oldest_ts") is None:
+            return False
+        older = store.messages(peer, count, before=(chat_view["oldest_ts"], chat_view["oldest_id"]))
+        if lst.controls and getattr(lst.controls[0], "data", None) == "older":
+            lst.controls.pop(0)
+        if not older:
+            if update:
+                safe_update()
+            return False
+        head, last_day = [], None
+        for m in older:
+            d = day_key(m["ts"])
+            if d != last_day:
+                head.append(date_chip(m["ts"]))
+                last_day = d
+            head.append(build_bubble(m))
+        if last_day == chat_view.get("first_day") and lst.controls:
+            lst.controls.pop(0)  # дата уже есть у подгруженной части — не дублируем
+        if len(older) >= count:
+            head.insert(0, older_button())
+        lst.controls[0:0] = head
+        anchor_id = chat_view.get("oldest_id")
+        chat_view["oldest_ts"] = older[0]["ts"]
+        chat_view["oldest_id"] = older[0]["id"]
+        chat_view["first_day"] = day_key(older[0]["ts"])
+        lst.auto_scroll = False
+        chat_view["at_bottom"] = False
+        if update:
+            stage_chat_scroll(lst, key=anchor_id)
+            safe_update()
+        return True
+
     def scroll_to_message(msg_id):
         lst = chat_view.get("list")
+        if lst is not None and msg_id and msg_id not in chat_view.get("bubbles", {}) and store.has_message(msg_id):
+            for _ in range(50):  # цитата на старое сообщение — догружаем историю, пока не найдём
+                if msg_id in chat_view.get("bubbles", {}) or not load_older(update=False):
+                    break
+            safe_update()
         if lst is None or not msg_id or msg_id not in chat_view.get("bubbles", {}):
             show_notify("Сообщение не найдено (возможно, удалено)")
             return
@@ -3050,9 +3850,17 @@ def main(page: ft.Page):
         if mine and can_send:
             items.append(item(ft.Icons.DELETE_FOREVER_OUTLINED, "Удалить у всех", lambda: delete_for_all(m),
                               T["danger"]))
+        body = [emoji_row if can_send else ft.Container(), ft.Divider(height=1, color=T["divider"]), *items]
+        if is_mobile:  # телефон: меню выезжает снизу (как в Telegram), его можно смахнуть вниз
+            open_dialog(ft.BottomSheet(
+                content=ft.Container(content=ft.Column(body, tight=True, spacing=0, scroll=ft.ScrollMode.AUTO),
+                                     padding=ft.padding.only(left=8, right=8, bottom=12)),
+                show_drag_handle=True, enable_drag=True, use_safe_area=True, is_scroll_controlled=True,
+                shape=ft.RoundedRectangleBorder(radius=ft.border_radius.only(top_left=22, top_right=22)),
+                animation_style=ft.AnimationStyle(duration=260, reverse_duration=180)))
+            return
         open_dialog(ft.AlertDialog(
-            content=ft.Column([emoji_row if can_send else ft.Container(), ft.Divider(height=1), *items],
-                              tight=True, spacing=0, width=320, scroll=ft.ScrollMode.AUTO),
+            content=ft.Column(body, tight=True, spacing=0, width=320, scroll=ft.ScrollMode.AUTO),
             content_padding=ft.padding.symmetric(horizontal=8, vertical=12)))
 
     def open_forward(m):
@@ -3096,18 +3904,29 @@ def main(page: ft.Page):
             actions=[ft.TextButton("Отмена", on_click=lambda e: close_dialog())]))
 
     def append_bubble(msg):
-        with render_lock:  # входящее приходит из фонового потока — не мешаем перерисовке экрана
+        with render_lock:
             lst = chat_view["list"]
             if lst is None or state["screen"] != "chat" or chat_view.get("peer") != msg["peer"]:
                 return
+            follow = chat_view.get("at_bottom", True) or msg["sender"] == me()
             d = day_key(msg["ts"])
             if d != chat_view.get("last_day"):
                 lst.controls.append(date_chip(msg["ts"]))
                 chat_view["last_day"] = d
             lst.controls.append(build_bubble(msg))
+            if follow:
+                stage_chat_scroll(lst)
+                chat_view["at_bottom"] = True
+            jump = chat_view.get("jump")
+            if jump is not None:
+                jump.visible = not follow
             safe_update()
+        if is_wide():
+            refresh_chats_list()
 
     def mark_chat_read(peer):
+        if not chat_is_readable(state, chat_view, app_state, peer):
+            return
         rows = store.unread_incoming(peer, me())
         if prefs.get("send_read", True):
             for r in rows:
@@ -3169,7 +3988,6 @@ def main(page: ft.Page):
 
     # ------------------------------------------------------------ чат: экран
 
-    @locked
     def take_reply_meta():
         """{"reply": …} для отправляемого сообщения, если включён режим ответа."""
         if chat_view.get("mode") != "reply" or not chat_view.get("mode_msg"):
@@ -3197,32 +4015,41 @@ def main(page: ft.Page):
             recorder["ctrl"] = ctrl
         return recorder["ctrl"]
 
+    @locked
     def render_chat_room(peer_nick):
         close_layer(update=False)
         state["screen"] = "chat"
         state["active_peer"] = peer_nick
-        page.clean()
+        begin_screen()
         page.floating_action_button = None
         fs = int(appearance.get("font_size") or 15)
 
-        chat_list = ft.ListView(expand=True, spacing=6, auto_scroll=True,
+        chat_list = ft.ListView(expand=True, spacing=6, auto_scroll=False,
+                                on_scroll_interval=150,
                                 padding=ft.padding.symmetric(horizontal=10, vertical=12))
+        stage_chat_scroll(chat_list)
         stop_voice()
         chat_view.update({"list": chat_list, "peer": peer_nick, "ticks": {}, "last_day": None, "bubbles": {},
-                          "voice_ui": {}, "mode": None, "mode_msg": None})
+                          "voice_ui": {}, "mode": None, "mode_msg": None, "at_bottom": True})
         grp = group_of(peer_nick)
         can_send = peer_recipients(peer_nick) is not None
-        msgs = store.messages(peer_nick)
+        msgs = store.messages(peer_nick, HISTORY_PAGE)
         for m in msgs:
             d = day_key(m["ts"])
             if d != chat_view["last_day"]:
                 chat_list.controls.append(date_chip(m["ts"]))
                 chat_view["last_day"] = d
             chat_list.controls.append(build_bubble(m))
+        chat_view["oldest_ts"] = msgs[0]["ts"] if msgs else None
+        chat_view["oldest_id"] = msgs[0]["id"] if msgs else None
+        chat_view["first_day"] = day_key(msgs[0]["ts"]) if msgs else None
+        if len(msgs) >= HISTORY_PAGE:
+            chat_list.controls.insert(0, older_button())
         if not msgs:
             chat_list.controls.append(ft.Container(
                 content=ft.Column([
-                    ft.Text("👋", size=44),
+                    app_logo(64),
+                    ft.Container(height=4),
                     ft.Text("Сообщений пока нет", size=15, color="white", weight=ft.FontWeight.BOLD),
                     ft.Text("Напиши первым — всё шифруется на устройствах", size=12, color="white70",
                             text_align=ft.TextAlign.CENTER),
@@ -3230,6 +4057,31 @@ def main(page: ft.Page):
                 bgcolor=ft.Colors.with_opacity(0.35, "black"), border_radius=18, padding=20,
                 margin=ft.margin.only(top=60, left=40, right=40)))
 
+        def jump_latest(e=None):
+            if chat_view.get("list") is not chat_list:
+                return
+            chat_view["at_bottom"] = True
+            stage_chat_scroll(chat_list)
+            jump_button.visible = False
+            safe_update()
+            page.run_thread(mark_chat_read, peer_nick)
+
+        jump_button = ft.TextButton("К последним сообщениям ↓", visible=False, on_click=jump_latest)
+        chat_view["jump"] = jump_button
+
+        def on_chat_scroll(e):
+            if chat_view.get("list") is not chat_list or state.get("active_peer") != peer_nick:
+                return
+            bottom = scroll_is_at_bottom(e.pixels, e.max_scroll_extent)
+            changed = bottom != chat_view.get("at_bottom", True)
+            chat_view["at_bottom"] = bottom
+            jump_button.visible = not bottom
+            if changed:
+                safe_update()
+                if bottom:
+                    page.run_thread(mark_chat_read, peer_nick)
+
+        chat_list.on_scroll = on_chat_scroll
         msg_input = ft.TextField(
             hint_text="Сообщение" if prefs.get("enter_sends", True) else "Сообщение (Ctrl+Enter — отправить)",
             expand=True, multiline=True, min_lines=1, max_lines=6, shift_enter=bool(prefs.get("enter_sends", True)),
@@ -3353,7 +4205,8 @@ def main(page: ft.Page):
             ])
 
         header = top_bar([
-            icon_btn(ft.Icons.ARROW_BACK, lambda e: render_chats_list(), "Назад (Esc)", color=T["text"]),
+            icon_btn(ft.Icons.CLOSE_ROUNDED if is_wide() else ft.Icons.ARROW_BACK, lambda e: render_chats_list(),
+                     "Закрыть чат (Esc)" if is_wide() else "Назад (Esc)", color=T["text"]),
             ft.Container(
                 content=ft.Row([avatar_box, ft.Column([name_lbl, status_lbl], spacing=0, expand=True,
                                                       alignment=ft.MainAxisAlignment.CENTER)], spacing=10),
@@ -3478,9 +4331,9 @@ def main(page: ft.Page):
                          ink=True),
         ], spacing=8, vertical_alignment=ft.CrossAxisAlignment.END)
         if can_send:
-            composer_body = [emoji_panel, mode_bar, input_row, rec_row]
+            composer_body = [jump_button, emoji_panel, mode_bar, input_row, rec_row]
         else:
-            composer_body = [ft.Container(content=ft.Text("Ты больше не участник этой группы", color=T["muted"],
+            composer_body = [jump_button, ft.Container(content=ft.Text("Ты больше не участник этой группы", color=T["muted"],
                                                           text_align=ft.TextAlign.CENTER), padding=12,
                                           alignment=ft.alignment.center)]
         composer = ft.Container(
@@ -3496,7 +4349,16 @@ def main(page: ft.Page):
                                         color="white", expand=True)], spacing=8),
                 bgcolor="#B71C1C", padding=ft.padding.symmetric(horizontal=12, vertical=8)))
         parts += [wallpaper_wrap(chat_list), composer]
-        page.add(ft.Column(parts, spacing=0, expand=True))
+        chat_col = ft.Column(parts, spacing=0, expand=True)
+        clear_notes(peer_nick)
+        layout["wide"] = is_wide()
+        if layout["wide"] and pane_mounted():
+            swap_right(chat_col)
+        elif layout["wide"]:
+            show_screen(two_pane(build_chats_pane(), chat_col))
+        else:
+            layout["left"] = None
+            show_screen(chat_col)
         refresh_chat_status()
         page.run_thread(mark_chat_read, peer_nick)
 
@@ -3967,7 +4829,7 @@ def main(page: ft.Page):
         state["profile_nick"] = nick
         state["active_peer"] = None
         chat_view["list"] = None
-        page.clean()
+        begin_screen()
         page.floating_action_button = None
         is_self = (nick == me())
         online = state["peer_online"].get(nick)
@@ -4105,7 +4967,7 @@ def main(page: ft.Page):
                          padding=ft.padding.symmetric(horizontal=16, vertical=4)),
             ft.Container(height=20),
         ], spacing=0, scroll=ft.ScrollMode.AUTO, expand=True, horizontal_alignment=ft.CrossAxisAlignment.STRETCH)
-        page.add(ft.Container(content=body, expand=True, bgcolor=T["bg"]))
+        show_screen(ft.Container(content=body, expand=True, bgcolor=T["bg"]))
 
     # ------------------------------------------------------------ реестр / профиль
 
@@ -4142,6 +5004,9 @@ def main(page: ft.Page):
     def enter_app():
         start_mqtt()
         render_chats_list()
+        if blocked_reason():
+            apply_admin_effects()  # бан / техработы / старая версия — по последней известной конфигурации
+        ask_notification_permission()
         page.run_thread(refresh_contacts)
 
     def logout_and_wipe():
@@ -4177,7 +5042,7 @@ def main(page: ft.Page):
         state["active_peer"] = None
         chat_view["list"] = None
         ui["net_dot"] = ui["net_label"] = None
-        page.clean()
+        begin_screen()
         page.floating_action_button = None
 
         accept_btn = primary_button("Принять и продолжить", width=300)
@@ -4199,8 +5064,9 @@ def main(page: ft.Page):
         cb.on_change = on_cb
         accept_btn.on_click = do_accept
 
-        page.add(ft.Container(
+        show_screen(ft.Container(
             content=ft.Column([
+                app_logo(72),
                 ft.Text("Пользовательское соглашение", size=22, weight=ft.FontWeight.BOLD, color=T["text"]),
                 ft.Text("Условия изменились или ещё не приняты", size=12, color=T["muted"]),
                 ft.Container(content=ft.Column([ft.Text(TERMS_TEXT, size=13, selectable=True, color=T["text"])],
@@ -4293,7 +5159,7 @@ def main(page: ft.Page):
         state["active_peer"] = None
         chat_view["list"] = None
         ui["net_dot"] = ui["net_label"] = None
-        page.clean()
+        begin_screen()
         page.floating_action_button = None
 
         builders = {None: settings_main, "profile": settings_profile, "notifications": settings_notifications,
@@ -4303,7 +5169,7 @@ def main(page: ft.Page):
         controls = builders[sub]()
         body = ft.Column(controls, spacing=18, horizontal_alignment=ft.CrossAxisAlignment.STRETCH)
         back = render_chats_list if sub is None else (lambda: render_settings_screen())
-        page.add(ft.Column([
+        show_screen(ft.Column([
             screen_header(SETTINGS_TITLES[sub], back),
             ft.Container(content=ft.Column([centered(body), ft.Container(height=16)], scroll=ft.ScrollMode.AUTO,
                                            expand=True),
@@ -4338,7 +5204,9 @@ def main(page: ft.Page):
 
         profile_card = ft.Container(
             content=ft.Row([
-                make_avatar_widget(u["username"], u.get("avatar_path"), radius=34),
+                ft.Container(content=make_avatar_widget(u["username"], u.get("avatar_path"), radius=34),
+                             on_click=lambda e: open_profile(u["username"]), border_radius=36,
+                             tooltip="Мой профиль"),
                 ft.Column([
                     ft.Text(u.get("name") or u["username"], size=20, weight=ft.FontWeight.BOLD, color=T["text"],
                             max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
@@ -4480,6 +5348,14 @@ def main(page: ft.Page):
         ]
 
     # ---------------- уведомления
+    def test_notification(e=None):
+        if notifier is None:
+            show_notify("В браузере системные уведомления недоступны", error=True)
+            return
+        ask_notification_permission()
+        notifier.show("__test__", "CatChat", "Так выглядит уведомление о новом сообщении 🐾",
+                      themed_logo_file(128, T.get("accent") if appearance.get("logo_tint") else None, False))
+
     def settings_notifications():
         def toggle(key):
             def h(val):
@@ -4489,20 +5365,24 @@ def main(page: ft.Page):
 
         rows = [
             switch_row(ft.Icons.NOTIFICATIONS_ACTIVE_OUTLINED, "Уведомления о сообщениях",
-                       "Всплывающее уведомление, когда чат не открыт", prefs.get("notify", True), toggle("notify"),
+                       "Системные уведомления, когда CatChat свёрнут", prefs.get("notify", True), toggle("notify"),
                        "#E05A9C"),
         ]
         if prefs.get("notify", True):
             rows.append(switch_row(ft.Icons.SHORT_TEXT, "Показывать текст", "Иначе — только «новое сообщение»",
                                    prefs.get("notify_preview", True), toggle("notify_preview"), "#F08A24"))
+            rows.append(switch_row(ft.Icons.APP_SHORTCUT_OUTLINED, "Когда приложение открыто",
+                                   "Уведомлять о сообщениях из других чатов", prefs.get("notify_in_app", False),
+                                   toggle("notify_in_app"), "#8E6CEF"))
         rows.append(switch_row(ft.Icons.TAB_OUTLINED, "Счётчик в заголовке окна", "(3) CatChat — сколько непрочитанных",
                                prefs.get("title_badge", True), toggle("title_badge"), "#3E8EDE"))
         return [
             section("Сообщения", rows),
-            section("", [nav_row(ft.Icons.PLAY_CIRCLE_OUTLINE, "Проверить уведомление", None,
-                                 lambda e: show_notify("💬 CatChat: так выглядит уведомление"), "#2FB67C")]),
-            note("Системные push-уведомления, когда приложение закрыто, пока не поддерживаются: сообщения "
-                 "доставятся при следующем входе."),
+            section("", [nav_row(ft.Icons.PLAY_CIRCLE_OUTLINE, "Проверить уведомление", None, test_notification,
+                                 "#2FB67C")]),
+            note("Уведомления приходят, пока CatChat запущен — открыт или свёрнут. Если приложение полностью "
+                 "закрыто (смахнуто из недавних или выгружено системой), сообщения дождутся следующего входа. "
+                 "На Android разреши CatChat уведомления и отключи для него экономию батареи."),
         ]
 
     # ---------------- конфиденциальность
@@ -4574,6 +5454,9 @@ def main(page: ft.Page):
                 switch_row(ft.Icons.EMOJI_EMOTIONS_OUTLINED, "Крупные эмодзи",
                            "Сообщение из 1–3 эмодзи — большим размером", prefs.get("big_emoji", True),
                            toggle_pref("big_emoji"), "#FFB300"),
+                switch_row(ft.Icons.EMOJI_EMOTIONS_OUTLINED, "Анимированные смайлики",
+                           "Две короткие пульсации вместо постоянного движения",
+                           prefs.get("animated_emoji", True), toggle_pref("animated_emoji"), "#FFB300"),
                 nav_row(ft.Icons.FORMAT_SIZE, "Размер шрифта и фон чата", "Настраивается в «Оформлении»",
                         lambda e: render_appearance_screen(), "#8E6CEF"),
             ]),
@@ -4807,12 +5690,28 @@ def main(page: ft.Page):
         ]
 
     # ---------------- о приложении
+    dev_taps = {"n": 0, "t": 0.0}
+
+    def version_tap(e):
+        """Как в Android: 7 нажатий на версию → «Режим разработчика»."""
+        now = time.time()
+        dev_taps["n"] = dev_taps["n"] + 1 if now - dev_taps["t"] < 1.5 else 1
+        dev_taps["t"] = now
+        left = 7 - dev_taps["n"]
+        if left <= 0:
+            dev_taps["n"] = 0
+            ask_admin_password(lambda: render_settings_screen("about"))
+        elif left <= 3:
+            show_notify(f"До режима разработчика: {left}")
+
     def settings_about():
         return [
             ft.Container(content=ft.Column([
                 app_logo(80),
                 ft.Text("CatChat", size=24, weight=ft.FontWeight.BOLD, color=T["text"]),
-                ft.Text(f"Версия {APP_VERSION}", size=13, color=T["muted"]),
+                ft.Container(content=ft.Text(f"Версия {APP_VERSION}", size=13, color=T["muted"]),
+                             on_click=version_tap, padding=ft.padding.symmetric(horizontal=10, vertical=4),
+                             border_radius=10),
             ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=6),
                 bgcolor=T["card"], border_radius=18, padding=20),
             section("Информация", [
@@ -4889,7 +5788,10 @@ def main(page: ft.Page):
         def picked(path, name):
             try:
                 with open(path, "rb") as f:
-                    blob = f.read()
+                    blob = f.read(BACKUP_MAX_BYTES + 1)
+                if len(blob) > BACKUP_MAX_BYTES:
+                    show_notify("Копия слишком большая (до 50 МБ)", error=True)
+                    return
             except Exception:
                 show_notify("Не удалось прочитать файл", error=True)
                 return
@@ -4910,7 +5812,11 @@ def main(page: ft.Page):
                 if data.get("owner") != me():
                     fail(f"Это копия другого аккаунта (@{data.get('owner')})")
                     return
-                added = restore_backup(data, files)
+                try:
+                    added = restore_backup(data, files, owner=me())
+                except (ValueError, OSError, sqlite3.Error) as exc:
+                    fail(str(exc) if isinstance(exc, ValueError) else "Не удалось сохранить копию. Проверь свободное место.")
+                    return
                 close_dialog()
                 show_notify(f"Восстановлено сообщений: {added}")
                 rerender_settings("data")
@@ -5048,7 +5954,7 @@ def main(page: ft.Page):
         state["active_peer"] = None
         chat_view["list"] = None
         ui["net_dot"] = ui["net_label"] = None
-        page.clean()
+        begin_screen()
         page.floating_action_button = None
 
         def set_and_rerender(**kw):
@@ -5189,6 +6095,11 @@ def main(page: ft.Page):
             appearance["wall_in_list"] = bool(val)
             save_appearance()
 
+        def toggle_logo_tint(val):
+            appearance["logo_tint"] = bool(val)
+            save_appearance()
+            render_appearance_screen()
+
         def labeled(title, ctrl, hint=None):
             items = [ft.Text(title, size=13, color=T["text"])]
             if hint:
@@ -5218,12 +6129,20 @@ def main(page: ft.Page):
                            bool(appearance.get("wall_in_list")), toggle_in_list, color="#1FB5C4"),
             ]),
             section("Текст", [labeled("Размер шрифта сообщений", font_slider)]),
+            section("Логотип", [
+                ft.Container(content=ft.Row([app_logo(44), ft.Text("Так логотип выглядит в приложении", size=13,
+                                                                     color=T["muted"], expand=True)], spacing=12),
+                             padding=ft.padding.only(left=14, right=14, top=10, bottom=4)),
+                switch_row(ft.Icons.COLOR_LENS_OUTLINED, "Логотип в цвет темы",
+                           "Выкл — оригинальные цвета icon.png", bool(appearance.get("logo_tint")),
+                           toggle_logo_tint, color="#8E6CEF"),
+            ]),
             ft.Row([ft.TextButton("Сбросить оформление", icon=ft.Icons.RESTART_ALT, on_click=reset)],
                    alignment=ft.MainAxisAlignment.CENTER),
             ft.Container(height=10),
         ], spacing=18, horizontal_alignment=ft.CrossAxisAlignment.STRETCH)
 
-        page.add(ft.Column([
+        show_screen(ft.Column([
             screen_header("Оформление", render_settings_screen),
             ft.Container(content=ft.Column([centered(body)], scroll=ft.ScrollMode.AUTO, expand=True),
                          expand=True, bgcolor=T["bg"], padding=ft.padding.symmetric(horizontal=12, vertical=14)),
@@ -5372,7 +6291,7 @@ def main(page: ft.Page):
             return
         state["screen"] = "group"
         state["profile_nick"] = peer
-        page.clean()
+        begin_screen()
         page.floating_action_button = None
         owner = g["owner"] == me()
         member = me() in g["members"]
@@ -5428,7 +6347,7 @@ def main(page: ft.Page):
             section("Действия", actions),
             section(f"Участники ({len(members)})", [member_row(n) for n in members]),
         ], spacing=14)
-        page.add(ft.Column([
+        show_screen(ft.Column([
             screen_header("О группе", profile_go_back),
             ft.Container(content=ft.Column([centered(body)], scroll=ft.ScrollMode.AUTO, expand=True),
                          expand=True, bgcolor=T["bg"], padding=ft.padding.symmetric(horizontal=12, vertical=14)),
@@ -5505,17 +6424,51 @@ def main(page: ft.Page):
         chat_view["status"] = None
         chat_view["set_mode"] = None
         stop_voice()
-        page.clean()
+        begin_screen()
+        layout["wide"] = is_wide()
+        if layout["wide"] and pane_mounted():
+            swap_right(chat_placeholder())
+        elif layout["wide"]:
+            show_screen(two_pane(build_chats_pane(), chat_placeholder()))
+        else:
+            layout["left"] = None
+            show_screen(build_chats_pane())
+        update_net_indicator()
+        update_title()
 
-        net_dot = ft.Container(width=8, height=8, border_radius=4, bgcolor=T["danger"])
-        net_label = ft.Text("", size=12, color=T["muted"])
+    def chat_placeholder():
+        return wallpaper_wrap(ft.Container(
+            content=ft.Column([
+                ft.Container(content=app_logo(96, shadow=True), opacity=0.92),
+                ft.Container(content=ft.Text("Выбери, кому хочешь написать", size=13, color="white"),
+                             bgcolor=ft.Colors.with_opacity(0.35, "black"), border_radius=14,
+                             padding=ft.padding.symmetric(horizontal=14, vertical=6)),
+            ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=14, tight=True),
+            alignment=ft.alignment.center, expand=True))
+
+    def build_chats_pane():
+        """Колонка со списком чатов (шапка, поиск, истории, чаты). На ПК — левая часть окна."""
+        wide = is_wide()
+        compact = not is_mobile  # ПК: плотные строки как в Telegram Desktop; телефон: чуть крупнее под палец
+        # размеры строки списка: (радиус аватарки, имя, превью, отступ по вертикали, расстояние между строками)
+        av_r, name_fs, prev_fs, pad_v, row_gap = (24, 15, 13, 6, 1) if compact else (25, 16, 14, 7, 0)
+        net = str(state["net"])  # сразу рисуем реальное состояние, а не «красную точку» до первого события сети
+        net_dot = ft.Container(width=8, height=8, border_radius=4, animate=ft.Animation(300, ft.AnimationCurve.EASE_OUT),
+                               bgcolor={"online": T["online"], "connecting": "#FFA726"}.get(net, T["danger"]))
+        net_label = ft.Text({"online": "в сети", "connecting": "подключение…"}.get(net, "нет соединения"),
+                            size=12, color=T["muted"])
         ui["net_dot"], ui["net_label"] = net_dot, net_label
 
-        for old_story in store.expired_stories():
-            cache_remove(old_story.get("media_path"))
-            store.delete_story(old_story["author"])
+        contacts = {}
 
-        contacts = {c["nick"]: c for c in store.contacts()}
+        def reload_contacts():
+            for old_story in store.expired_stories():
+                cache_remove(old_story.get("media_path"))
+                store.delete_story(old_story["author"])
+            contacts.clear()
+            contacts.update({c["nick"]: c for c in store.contacts()})
+
+        reload_contacts()
 
         def avatar_of(nick):
             if nick == me():
@@ -5544,12 +6497,9 @@ def main(page: ft.Page):
 
         me_nick = me()
         header = top_bar([
-            ft.Container(content=make_avatar_widget(me_nick, avatar_of(me_nick), radius=19),
-                         on_click=lambda e: open_profile(me_nick), border_radius=20, tooltip="Мой профиль",
-                         padding=ft.padding.only(left=6)),
             ft.Container(width=6),
-            app_logo(30),
-            ft.Container(width=2),
+            app_logo(32),
+            ft.Container(width=4),
             ft.Column([ft.Text("CatChat", size=20, weight=ft.FontWeight.BOLD, color=T["text"]),
                        ft.Row([net_dot, net_label], spacing=6, vertical_alignment=ft.CrossAxisAlignment.CENTER)],
                       spacing=0, expand=True),
@@ -5558,49 +6508,101 @@ def main(page: ft.Page):
             icon_btn(ft.Icons.SETTINGS_OUTLINED, lambda e: render_settings_screen(), "Настройки"),
         ])
 
+        # ---- объявление администратора (плашка сверху, закрывается у каждого отдельно)
+        ann_box = ft.Container(visible=False, padding=ft.padding.only(left=10, right=10, top=8, bottom=2),
+                               bgcolor=T["panel"])
+
+        def fill_announce():
+            ann = admin_cfg.get("announce") or None
+            if not ann or store.kv_get("announce_seen") == ann.get("id"):
+                ann_box.visible = False
+                return
+
+            def dismiss(e, aid=ann.get("id")):
+                store.kv_set("announce_seen", aid)
+                ann_box.visible = False
+                safe_update()
+            ann_box.visible = True
+            ann_box.content = ft.Container(
+                content=ft.Row([
+                    ft.Container(content=ft.Icon(ft.Icons.CAMPAIGN_ROUNDED, color="white", size=20), width=36,
+                                 height=36, border_radius=12, bgcolor=T["accent"], alignment=ft.alignment.center),
+                    ft.Column([
+                        ft.Text(ann.get("title") or "Объявление CatChat", size=14, weight=ft.FontWeight.BOLD,
+                                color=T["text"]),
+                        ft.Text(ann.get("text") or "", size=13, color=T["text"], selectable=True,
+                                visible=bool(ann.get("text"))),
+                    ], spacing=2, expand=True, tight=True),
+                    ft.IconButton(icon=ft.Icons.CLOSE_ROUNDED, icon_size=18, icon_color=T["muted"], tooltip="Скрыть",
+                                  on_click=dismiss),
+                ], spacing=10, vertical_alignment=ft.CrossAxisAlignment.START),
+                bgcolor=ft.Colors.with_opacity(0.14, T["accent"]), border_radius=16,
+                padding=ft.padding.only(left=10, top=10, bottom=10, right=2),
+                border=ft.border.all(1, ft.Colors.with_opacity(0.3, T["accent"])))
+
+        fill_announce()
+
         # ---- истории
         stories_row = ft.Row(scroll=ft.ScrollMode.AUTO, spacing=14)
-        my_story = store.get_story(me_nick)
-        stories_row.controls.append(ft.Container(
-            content=ft.Column([
-                ft.Stack([
-                    ft.Container(content=make_avatar_widget(me_nick, avatar_of(me_nick), radius=24),
-                                 padding=2, border_radius=28,
-                                 border=ft.border.all(2, T["accent"]) if my_story else None),
-                    ft.Container(content=ft.Icon(ft.Icons.ADD, color="white", size=14), width=20, height=20,
-                                 border_radius=10, bgcolor=T["accent"], alignment=ft.alignment.center,
-                                 border=ft.border.all(2, T["panel"]), right=0, bottom=0),
-                ], width=56, height=56),
-                ft.Text("Моя история", size=11, color=T["muted"], width=66, text_align=ft.TextAlign.CENTER,
-                        max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
-            ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=3, tight=True),
-            on_click=lambda e: view_story(my_story) if my_story else open_create_story(),
-            on_long_press=lambda e: open_create_story(), tooltip="Нажми — посмотреть/создать, долго — новая"))
-        for s in store.fresh_stories():
-            if s["author"] == me_nick:
-                continue
+
+        def fill_stories():
+            stories_row.controls = []
+            my_story = store.get_story(me_nick)
+            add_story_items(my_story)
+
+        def add_story_items(my_story):
             stories_row.controls.append(ft.Container(
                 content=ft.Column([
-                    ft.Container(content=make_avatar_widget(s["author"], avatar_of(s["author"]), radius=24),
-                                 padding=2, border_radius=30,
-                                 border=ft.border.all(2.5, T["accent"])),
-                    ft.Text(display_name(s["author"]), size=11, color=T["text"], width=66, max_lines=1,
-                            overflow=ft.TextOverflow.ELLIPSIS, text_align=ft.TextAlign.CENTER),
+                    ft.Stack([
+                        ft.Container(content=make_avatar_widget(me_nick, avatar_of(me_nick), radius=24),
+                                     padding=2, border_radius=28,
+                                     border=ft.border.all(2, T["accent"]) if my_story else None),
+                        ft.Container(content=ft.Icon(ft.Icons.ADD, color="white", size=14), width=20, height=20,
+                                     border_radius=10, bgcolor=T["accent"], alignment=ft.alignment.center,
+                                     border=ft.border.all(2, T["panel"]), right=0, bottom=0),
+                    ], width=56, height=56),
+                    ft.Text("Моя история", size=11, color=T["muted"], width=66, text_align=ft.TextAlign.CENTER,
+                            max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
                 ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=3, tight=True),
-                on_click=lambda e, sd=s: view_story(sd)))
+                on_click=lambda e: view_story(my_story) if my_story else open_create_story(),
+                on_long_press=lambda e: open_create_story(), tooltip="Нажми — посмотреть/создать, долго — новая"))
+            for s in store.fresh_stories():
+                if s["author"] == me_nick:
+                    continue
+                stories_row.controls.append(ft.Container(
+                    content=ft.Column([
+                        ft.Container(content=make_avatar_widget(s["author"], avatar_of(s["author"]), radius=24),
+                                     padding=2, border_radius=30,
+                                     border=ft.border.all(2.5, T["accent"])),
+                        ft.Text(display_name(s["author"]), size=11, color=T["text"], width=66, max_lines=1,
+                                overflow=ft.TextOverflow.ELLIPSIS, text_align=ft.TextAlign.CENTER),
+                    ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=3, tight=True),
+                    on_click=lambda e, sd=s: view_story(sd)))
+        fill_stories()
         stories_bar = ft.Container(content=stories_row, bgcolor=T["panel"],
                                    padding=ft.padding.only(left=14, right=14, top=4, bottom=10))
 
         # ---- чаты
-        chats_col = ft.ListView(expand=True, spacing=4, padding=ft.padding.symmetric(horizontal=8, vertical=8))
-        unread = store.unread_counts(me_nick)
+        chats_col = ft.ListView(expand=True, spacing=row_gap, padding=ft.padding.symmetric(horizontal=6, vertical=4))
+        unread = {}
         items = []
-        for row in store.all("SELECT peer, created FROM chats"):
-            last = store.last_message(row["peer"])
-            items.append((last["ts"] if last else row["created"], row["peer"], last))
-        items.sort(key=lambda x: x[0], reverse=True)
+
+        def reload_items():
+            unread.clear()
+            unread.update(store.unread_counts(me_nick))
+            items.clear()
+            for row in store.all("SELECT peer, created FROM chats"):
+                last = store.last_message(row["peer"])
+                items.append((last["ts"] if last else row["created"], row["peer"], last))
+            items.sort(key=lambda x: x[0], reverse=True)
+
+        reload_items()
+
+        sel_bg = ft.Colors.with_opacity(0.22, T["accent"])
 
         def hover(e):
+            if e.control.data == "sel":
+                return
             e.control.bgcolor = T["hover"] if e.data == "true" else (
                 ft.Colors.with_opacity(0.82, T["card"]) if appearance.get("wall_in_list") and
                 appearance.get("wallpaper") != "none" else None)
@@ -5625,7 +6627,7 @@ def main(page: ft.Page):
                 preview, pcolor = "печатает…", T["link"]
             else:
                 pcolor = T["muted"]
-            preview_row.append(ft.Text(preview, size=14, color=pcolor, max_lines=1,
+            preview_row.append(ft.Text(preview, size=prev_fs, color=pcolor, max_lines=1,
                                        overflow=ft.TextOverflow.ELLIPSIS, expand=True))
             if n:
                 preview_row.append(ft.Container(content=ft.Text(str(n) if n < 100 else "99+", size=11, color="white",
@@ -5635,22 +6637,25 @@ def main(page: ft.Page):
             if peer in state["key_alerts"]:
                 preview_row.append(ft.Icon(ft.Icons.WARNING_AMBER_ROUNDED, color=T["danger"], size=16))
             on_wall = appearance.get("wall_in_list") and appearance.get("wallpaper") != "none"
+            selected = state["screen"] == "chat" and peer == state["active_peer"]
             item = ft.Container(
                 content=ft.Row([
-                    ft.Container(content=make_avatar_widget(peer, avatar_of(peer), radius=26,
+                    ft.Container(content=make_avatar_widget(peer, avatar_of(peer), radius=av_r,
                                                             online=None if is_group(peer) else
                                                             state["peer_online"].get(peer, False)),
                                  on_click=lambda e, p=peer: open_profile(p), border_radius=28,
                                  tooltip="Профиль"),
                     ft.Column([
-                        ft.Row([ft.Text(display_name(peer), weight=ft.FontWeight.BOLD, size=16, expand=True,
-                                        max_lines=1, overflow=ft.TextOverflow.ELLIPSIS, color=T["text"]),
+                        ft.Row([ft.Text(display_name(peer), weight=ft.FontWeight.BOLD, size=name_fs,
+                                        expand=True, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS, color=T["text"]),
                                 *meta_row], spacing=6),
                         ft.Row(preview_row, spacing=4),
-                    ], expand=True, spacing=3),
-                ], spacing=12),
-                padding=ft.padding.symmetric(horizontal=10, vertical=10), border_radius=16,
-                bgcolor=ft.Colors.with_opacity(0.82, T["card"]) if on_wall else None,
+                    ], expand=True, spacing=2),
+                ], spacing=10 if compact else 12),
+                padding=ft.padding.symmetric(horizontal=8, vertical=pad_v),
+                border_radius=12, data="sel" if selected else None,
+                bgcolor=sel_bg if selected else (ft.Colors.with_opacity(0.82, T["card"]) if on_wall else None),
+                ink=is_mobile, animate=ft.Animation(150, ft.AnimationCurve.EASE_OUT),
                 on_click=lambda e, p=peer: render_chat_room(p),
                 on_long_press=lambda e, p=peer: ask_delete_chat(p),
                 on_hover=hover)
@@ -5686,13 +6691,602 @@ def main(page: ft.Page):
         search_field.on_change = on_filter
         fill_list()
 
-        page.floating_action_button = ft.FloatingActionButton(
-            icon=ft.Icons.EDIT_OUTLINED, bgcolor=T["accent"], foreground_color="white", tooltip="Новый чат",
-            on_click=open_search_dialog, shape=ft.RoundedRectangleBorder(radius=18))
-        page.add(ft.Column([header, search_box, stories_bar, wallpaper_wrap(chats_col, for_list=True)],
-                           spacing=0, expand=True))
-        update_net_indicator()
-        update_title()
+        def refresh_in_place():
+            """Обновить список, не пересобирая экран: на телефоне это в разы дешевле, чем page.clean()+add."""
+            reload_contacts()
+            fill_announce()
+            fill_stories()
+            reload_items()
+            fill_list()
+
+        ui["chats_refresh"] = refresh_in_place
+
+        col = ft.Column([header, ann_box, search_box, stories_bar, wallpaper_wrap(chats_col, for_list=True)],
+                        spacing=0, expand=True)
+        fab = 52 if wide else 58
+        new_btn = ft.Container(content=ft.Icon(ft.Icons.EDIT_OUTLINED, color="white", size=22 if wide else 24),
+                               width=fab, height=fab, border_radius=18, bgcolor=T["accent"],
+                               alignment=ft.alignment.center, ink=True, tooltip="Новый чат",
+                               on_click=open_search_dialog, right=16, bottom=16 if wide else 22,
+                               shadow=ft.BoxShadow(blur_radius=10, color=ft.Colors.with_opacity(0.35, "black"),
+                                                   offset=ft.Offset(0, 3)))
+        return ft.Stack([col, new_btn], expand=True)
+
+    # ------------------------------------------------------------ режим разработчика: конфигурация от админа
+    def load_admin_cfg():
+        cfg = store.kv_get("admin_cfg")
+        return normalize_admin_cfg(cfg) if verify_admin_cfg(cfg) else dict(ADMIN_DEFAULT_CFG)
+
+    admin_cfg: dict[str, Any] = load_admin_cfg()
+
+    def accept_admin_cfg(cfg):
+        """Принять подписанную конфигурацию, если она новее текущей. True — если что-то поменялось."""
+        if not verify_admin_cfg(cfg) or cfg["rev"] <= admin_cfg.get("rev", 0):
+            return False
+        store.kv_set("admin_cfg", cfg)
+        admin_cfg.clear()
+        admin_cfg.update(normalize_admin_cfg(cfg))
+        return True
+
+    def is_banned(nick):
+        return isinstance(nick, str) and nick in (admin_cfg.get("bans") or {})
+
+    def blocked_reason():
+        """(вид, заголовок, текст) — если пользоваться приложением сейчас нельзя."""
+        u = state.get("user")
+        if u and is_banned(u["username"]):
+            why = (admin_cfg["bans"].get(u["username"]) or {}).get("reason") or "нарушение правил"
+            return "ban", "Аккаунт заблокирован", f"Администратор CatChat заблокировал @{u['username']}.\nПричина: {why}"
+        if admin_cfg.get("min_version") and version_tuple(APP_VERSION) < version_tuple(admin_cfg["min_version"]):
+            return ("update", "Нужно обновить CatChat",
+                    f"Эта версия ({APP_VERSION}) больше не поддерживается. Установи версию "
+                    f"{admin_cfg['min_version']} или новее.")
+        if admin_cfg.get("maintenance"):
+            return ("maintenance", "Технические работы",
+                    admin_cfg.get("maintenance_text") or "Мессенджер ненадолго недоступен. Скоро всё заработает!")
+        return None
+
+    def apply_admin_effects():
+        """Вызывается при новой конфигурации: блок/разблок экрана, баннер объявления, метки «заблокирован»."""
+        with render_lock:
+            if not state.get("user") or state["screen"] in ("auth", "admin"):
+                return
+            r = blocked_reason()
+            if r and state["screen"] != "blocked":
+                render_blocked(*r)
+            elif r and state["screen"] == "blocked" and state.get("blocked_kind") != r[0]:
+                render_blocked(*r)
+            elif not r and state["screen"] == "blocked":
+                render_chats_list()
+            elif not r:
+                refresh_chats_list()
+                refresh_chat_status()
+
+    def handle_admin_payload(payload):
+        if not payload:
+            return
+        try:
+            cfg = json.loads(payload.decode("utf-8"))
+        except Exception:
+            return
+        if accept_admin_cfg(cfg):
+            apply_admin_effects()
+
+    def render_blocked(kind, title, text):
+        close_layer(update=False)
+        state["screen"] = "blocked"
+        state["blocked_kind"] = kind
+        state["active_peer"] = None
+        chat_view["list"] = None
+        stop_voice()
+        begin_screen()
+        icon = {"ban": ft.Icons.BLOCK_ROUNDED, "update": ft.Icons.SYSTEM_UPDATE_ROUNDED}.get(
+            kind, ft.Icons.CONSTRUCTION_ROUNDED)
+        color = {"ban": T["danger"], "update": T["accent"]}.get(kind, "#F08A24")
+        actions = []
+        if kind == "update":
+            actions.append(primary_button("Скачать обновление", lambda e: page.launch_url(RELEASES_URL),
+                                          icon=ft.Icons.DOWNLOAD_ROUNDED, width=260))
+        if kind == "ban":
+            actions.append(primary_button("Выйти из аккаунта", lambda e: confirm(
+                "Выйти из аккаунта?", "Данные на этом устройстве будут удалены.", logout_and_wipe, yes_text="Выйти"),
+                icon=ft.Icons.LOGOUT, width=260, danger=True))
+        if kind == "maintenance":
+            actions.append(ft.Row([ft.ProgressRing(width=16, height=16, stroke_width=2, color=color),
+                                   ft.Text("Экран откроется сам, когда работы закончатся", size=12,
+                                           color=T["muted"])], tight=True, spacing=8))
+        actions.append(ft.TextButton("Режим разработчика", on_click=lambda e: ask_admin_password(
+            lambda: render_blocked(*(blocked_reason() or (kind, title, text)))),
+            style=ft.ButtonStyle(color=T["faint"])))
+        show_screen(ft.Container(
+            content=ft.Column([
+                app_logo(88, shadow=True),
+                ft.Container(height=6),
+                ft.Container(content=ft.Icon(icon, color="white", size=26), width=48, height=48, border_radius=24,
+                             bgcolor=color, alignment=ft.alignment.center),
+                ft.Text(title, size=22, weight=ft.FontWeight.BOLD, color=T["text"], text_align=ft.TextAlign.CENTER),
+                ft.Text(text, size=14, color=T["muted"], text_align=ft.TextAlign.CENTER),
+                ft.Container(height=6),
+                *actions,
+            ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, alignment=ft.MainAxisAlignment.CENTER,
+                spacing=10, tight=True, scroll=ft.ScrollMode.AUTO),
+            expand=True, alignment=ft.alignment.center, padding=ft.padding.only(left=28, right=28, top=TOP_PAD),
+            gradient=ft.LinearGradient(begin=ft.alignment.top_center, end=ft.alignment.bottom_center,
+                                       colors=[ft.Colors.with_opacity(0.18, color), T["bg"], T["bg"]])))
+
+    # ------------------------------------------------------------ админ-панель
+    admin_ctx: dict[str, Any] = {"ident": None, "client": None, "users": {}, "status": {}, "stories": set(),
+                                 "cfg": None, "net": "offline", "tab": "overview", "back": None, "timer": None,
+                                 "query": ""}
+
+    def ask_admin_password(back):
+        """Диалог «Режим разработчика»: пароль администратора → админ-панель."""
+        pwd = text_field(label="Пароль администратора", password=True, can_reveal_password=True, autofocus=True)
+        err = ft.Text("", size=12, color=T["danger"])
+        ring = ft.ProgressRing(width=18, height=18, stroke_width=2, visible=False)
+
+        def go(e=None):
+            ring.visible, err.value = True, ""
+            safe_update()
+
+            def work():
+                ident = admin_identity(pwd.value or "")
+                ring.visible = False
+                if not ident:
+                    err.value = "Неверный пароль"
+                    safe_update()
+                    return
+                close_dialog()
+                render_admin_panel(ident, back)
+            threading.Thread(target=work, daemon=True).start()
+
+        pwd.on_submit = go
+        open_dialog(ft.AlertDialog(
+            title=ft.Row([ft.Icon(ft.Icons.DEVELOPER_MODE_ROUNDED, color=T["accent"]),
+                          ft.Text("Режим разработчика", weight=ft.FontWeight.BOLD)], spacing=8),
+            content=ft.Column([ft.Text("Доступ только для администратора CatChat.", size=13, color=T["muted"]),
+                               pwd, ft.Row([ring, err], spacing=8)], tight=True, spacing=10, width=320),
+            actions=[ft.TextButton("Отмена", on_click=lambda e: close_dialog()),
+                     ft.TextButton("Войти", on_click=go)]))
+
+    def admin_schedule_refresh():
+        """Из MQTT-потока: перерисовать панель не чаще раза в 0.6 с."""
+        if admin_ctx["timer"] is not None:
+            return
+
+        def run():
+            admin_ctx["timer"] = None
+            with render_lock:
+                if state["screen"] == "admin" and admin_ctx.get("fill"):
+                    try:
+                        admin_ctx["fill"]()
+                        safe_update()
+                    except Exception:
+                        traceback.print_exc()
+        admin_ctx["timer"] = threading.Timer(0.6, run)
+        admin_ctx["timer"].daemon = True
+        admin_ctx["timer"].start()
+
+    def admin_start_client():
+        admin_stop_client()
+        admin_ctx.update({"users": {}, "status": {}, "stories": set(), "cfg": dict(admin_cfg)})
+
+        def on_connect(c, u, f, rc, p=None):
+            if getattr(rc, "is_failure", False):
+                admin_ctx["net"] = "offline"
+            else:
+                admin_ctx["net"] = "online"
+                c.subscribe([(f"{TOPIC_ROOT}/registry/+", 1), (f"{TOPIC_ROOT}/status/+", 1),
+                             (f"{TOPIC_ROOT}/stories/+", 0), (T_ADMIN, 1)])
+            admin_schedule_refresh()
+
+        def on_disconnect(c, u, f=None, rc=None, p=None):
+            admin_ctx["net"] = "connecting"
+            admin_schedule_refresh()
+
+        def on_message(c, u, msg):
+            topic, nick = msg.topic, msg.topic.rsplit("/", 1)[-1]
+            try:
+                if topic == T_ADMIN:
+                    if msg.payload:
+                        cfg = json.loads(msg.payload.decode("utf-8"))
+                        if verify_admin_cfg(cfg) and cfg["rev"] >= (admin_ctx["cfg"] or {}).get("rev", 0):
+                            admin_ctx["cfg"] = normalize_admin_cfg(cfg)
+                            accept_admin_cfg(cfg)
+                elif topic.startswith(f"{TOPIC_ROOT}/registry/"):
+                    if not msg.payload:
+                        admin_ctx["users"].pop(nick, None)
+                    else:
+                        prof = json.loads(msg.payload.decode("utf-8"))
+                        if isinstance(prof, dict):
+                            prof["_valid"] = bool(verify_profile(prof) and prof.get("username") == nick)
+                            admin_ctx["users"][nick] = prof
+                elif topic.startswith(f"{TOPIC_ROOT}/status/"):
+                    if msg.payload:
+                        admin_ctx["status"][nick] = json.loads(msg.payload.decode("utf-8"))
+                    else:
+                        admin_ctx["status"].pop(nick, None)
+                elif topic.startswith(f"{TOPIC_ROOT}/stories/"):
+                    (admin_ctx["stories"].add if msg.payload else admin_ctx["stories"].discard)(nick)
+            except Exception:
+                pass
+            admin_schedule_refresh()
+
+        c = new_client(f"catchat_admin_{device_id}_{uuid.uuid4().hex[:6]}")
+        c.on_connect, c.on_disconnect, c.on_message = on_connect, on_disconnect, on_message
+        c.reconnect_delay_set(1, 15)
+        admin_ctx["client"] = c
+        admin_ctx["net"] = "connecting"
+        c.connect_async(MQTT_HOST, MQTT_PORT, MQTT_KEEPALIVE)
+        c.loop_start()
+
+    def admin_stop_client():
+        c = admin_ctx.get("client")
+        admin_ctx["client"] = None
+        if c is not None:
+            try:
+                c.loop_stop()
+                c.disconnect()
+            except Exception:
+                pass
+
+    def admin_publish(topic, payload, retain=True):
+        c = admin_ctx.get("client")
+        if c is None or admin_ctx["net"] != "online":
+            show_notify("Нет связи с брокером", error=True)
+            return False
+        try:
+            info = c.publish(topic, payload, qos=1, retain=retain)
+            info.wait_for_publish(6)
+            return info.is_published()
+        except Exception:
+            traceback.print_exc()
+            return False
+
+    def admin_update_cfg(mutate, done_text="Сохранено и разослано всем"):
+        """Изменить конфигурацию, подписать ключом админа и разослать (retained)."""
+        cur = normalize_admin_cfg(admin_ctx["cfg"] or admin_cfg)
+        new = json.loads(json.dumps(admin_cfg_body(cur)))
+        mutate(new)
+        new["rev"] = max(int(cur.get("rev", 0)) + 1, int(time.time() * 1000))
+        new["ts"] = int(time.time())
+        signed = sign_admin_cfg(new, admin_ctx["ident"])
+
+        def work():
+            if admin_publish(T_ADMIN, json.dumps(signed, ensure_ascii=False).encode("utf-8")):
+                admin_ctx["cfg"] = normalize_admin_cfg(signed)
+                if accept_admin_cfg(signed):
+                    apply_admin_effects()
+                show_notify(done_text)
+                admin_schedule_refresh()
+            else:
+                show_notify("Не удалось отправить — проверь соединение", error=True)
+        threading.Thread(target=work, daemon=True).start()
+
+    def admin_exit():
+        admin_stop_client()
+        admin_ctx["ident"] = None
+        admin_ctx["fill"] = None
+        back = admin_ctx.get("back") or render_auth_screen
+        admin_ctx["back"] = None
+        back()
+
+    def fmt_seen(ts):
+        if not ts:
+            return "давно"
+        d = time.time() - ts
+        if d < 60:
+            return "только что"
+        if d < 3600:
+            return f"{int(d // 60)} мин назад"
+        if d < 86400:
+            return f"{int(d // 3600)} ч назад"
+        return datetime.fromtimestamp(ts).strftime("%d.%m.%Y")
+
+    def admin_user_dialog(nick):
+        prof = admin_ctx["users"].get(nick) or {"username": nick}
+        cfg = normalize_admin_cfg(admin_ctx["cfg"] or admin_cfg)
+        banned = nick in cfg["bans"]
+        st = admin_ctx["status"].get(nick) or {}
+        reason = text_field(label="Причина блокировки", value="", visible=not banned)
+
+        def do_ban(e):
+            close_dialog()
+            why = (reason.value or "").strip()[:200] or "нарушение правил"
+            admin_update_cfg(lambda c: c["bans"].__setitem__(nick, {"reason": why, "ts": int(time.time())}),
+                             f"@{nick} заблокирован")
+
+        def do_unban(e):
+            close_dialog()
+            admin_update_cfg(lambda c: c["bans"].pop(nick, None), f"@{nick} разблокирован")
+
+        def do_clear_story(e):
+            close_dialog()
+            threading.Thread(target=lambda: show_notify(
+                "История удалена" if admin_publish(t_story(nick), b"") else "Не удалось", error=False),
+                daemon=True).start()
+
+        def do_delete():
+            def work():
+                ok = admin_publish(t_registry(nick), b"") and admin_publish(t_status(nick), b"")
+                admin_publish(t_story(nick), b"")
+                show_notify(f"@{nick} удалён из реестра" if ok else "Не удалось", error=not ok)
+            threading.Thread(target=work, daemon=True).start()
+
+        rows = [
+            ft.Row([make_admin_avatar(prof, 28),
+                    ft.Column([ft.Text(prof.get("name") or nick, size=18, weight=ft.FontWeight.BOLD, color=T["text"]),
+                               ft.Text(f"@{nick}", color=T["link"], size=13)], spacing=0, expand=True)], spacing=12),
+            ft.Text(prof.get("bio") or "", size=12, color=T["muted"], visible=bool(prof.get("bio"))),
+            ft.Text(("🟢 в сети" if st.get("online") else f"⚪ был(а) {fmt_seen(st.get('ts'))}")
+                    + f" · профиль обновлён {fmt_seen(prof.get('ts'))}", size=12, color=T["muted"]),
+        ]
+        if prof.get("enc_pub") and prof.get("sign_pub"):
+            rows.append(ft.Text("Отпечаток: " + fingerprint(prof["enc_pub"], prof["sign_pub"]), size=11,
+                                color=T["faint"], selectable=True, font_family="monospace"))
+        if not prof.get("_valid", True):
+            rows.append(ft.Text("⚠ Подпись профиля неверна — возможно, подделка", size=12, color=T["danger"]))
+        if banned:
+            b = cfg["bans"][nick]
+            rows.append(ft.Text(f"⛔ Заблокирован {fmt_seen(b.get('ts'))}: {b.get('reason') or '—'}", size=13,
+                                color=T["danger"]))
+        rows.append(reason)
+        actions = [ft.TextButton("Закрыть", on_click=lambda e: close_dialog())]
+        if nick in admin_ctx["stories"]:
+            actions.insert(0, ft.TextButton("Удалить историю", on_click=do_clear_story))
+        actions.insert(0, ft.TextButton("Удалить из реестра", style=ft.ButtonStyle(color=T["danger"]),
+                                        on_click=lambda e: (close_dialog(), confirm(
+                                            f"Удалить @{nick} из реестра?",
+                                            "Профиль исчезнет из поиска, ник освободится. Если пользователь не "
+                                            "заблокирован, его приложение может восстановить профиль при входе.",
+                                            do_delete, yes_text="Удалить"))))
+        actions.insert(0, ft.TextButton("Разблокировать", on_click=do_unban) if banned else
+                       ft.TextButton("Заблокировать", on_click=do_ban, style=ft.ButtonStyle(color=T["danger"])))
+        open_dialog(ft.AlertDialog(content=ft.Column(rows, tight=True, spacing=8, width=360,
+                                                     scroll=ft.ScrollMode.AUTO),
+                                   actions=actions, actions_alignment=ft.MainAxisAlignment.END))
+
+    def make_admin_avatar(prof, radius):
+        nick = prof.get("username") or "?"
+        b64 = prof.get("avatar_b64")
+        d = radius * 2
+        if b64 and isinstance(b64, str) and len(b64) < 400_000:
+            return ft.Container(content=ft.Image(src_base64=b64, width=d, height=d, fit=ft.ImageFit.COVER),
+                                width=d, height=d, border_radius=radius, clip_behavior=ft.ClipBehavior.ANTI_ALIAS)
+        name = (prof.get("name") or nick).strip() or nick
+        return ft.Container(content=ft.Text(name[:1].upper(), size=int(radius * 0.8), weight=ft.FontWeight.BOLD,
+                                            color="white"),
+                            width=d, height=d, border_radius=radius, alignment=ft.alignment.center,
+                            gradient=avatar_gradient(nick))
+
+    def render_admin_panel(ident, back=None):
+        """Админ-панель: статистика, пользователи (бан/разбан/удаление), объявления, техработы и версии."""
+        close_layer(update=False)
+        first = admin_ctx.get("ident") is None or state["screen"] != "admin"
+        admin_ctx["ident"] = ident
+        if back is not None:
+            admin_ctx["back"] = back
+        state["screen"] = "admin"
+        begin_screen()
+        if first or admin_ctx.get("client") is None:
+            admin_start_client()
+
+        net_dot = ft.Container(width=8, height=8, border_radius=4, bgcolor="#FFA726")
+        net_label = ft.Text("подключение…", size=12, color=T["muted"])
+        body = ft.Column(expand=True, spacing=14, scroll=ft.ScrollMode.AUTO)
+        tabs_row = ft.Row(spacing=6, scroll=ft.ScrollMode.AUTO)
+        TABS = [("overview", "Обзор", ft.Icons.INSIGHTS_ROUNDED), ("users", "Пользователи", ft.Icons.PEOPLE_ALT_ROUNDED),
+                ("announce", "Объявление", ft.Icons.CAMPAIGN_ROUNDED), ("control", "Управление", ft.Icons.TUNE_ROUNDED)]
+
+        def set_tab(t):
+            admin_ctx["tab"] = t
+            fill()
+            safe_update()
+
+        def stat(icon, value, label, color):
+            return ft.Container(
+                content=ft.Column([
+                    ft.Container(content=ft.Icon(icon, color="white", size=18), width=34, height=34, border_radius=10,
+                                 bgcolor=color, alignment=ft.alignment.center),
+                    ft.Text(str(value), size=26, weight=ft.FontWeight.BOLD, color=T["text"]),
+                    ft.Text(label, size=12, color=T["muted"]),
+                ], spacing=4, tight=True),
+                bgcolor=T["card"], border_radius=18, padding=14, col={"xs": 6, "md": 4, "lg": 3})
+
+        def user_row(nick):
+            prof = admin_ctx["users"].get(nick) or {"username": nick}
+            st = admin_ctx["status"].get(nick) or {}
+            cfg = normalize_admin_cfg(admin_ctx["cfg"] or admin_cfg)
+            badges = []
+            if nick in cfg["bans"]:
+                badges.append(ft.Container(content=ft.Text("БАН", size=10, color="white", weight=ft.FontWeight.BOLD),
+                                           bgcolor=T["danger"], border_radius=6,
+                                           padding=ft.padding.symmetric(horizontal=6, vertical=1)))
+            if not prof.get("_valid", True):
+                badges.append(ft.Icon(ft.Icons.GPP_BAD_OUTLINED, color=T["danger"], size=16, tooltip="Подпись неверна"))
+            if nick in admin_ctx["stories"]:
+                badges.append(ft.Icon(ft.Icons.AUTO_STORIES_OUTLINED, color=T["accent"], size=16, tooltip="Есть история"))
+            online = bool(st.get("online"))
+            return ft.Container(
+                content=ft.Row([
+                    ft.Stack([make_admin_avatar(prof, 22),
+                              ft.Container(width=11, height=11, border_radius=6, bgcolor=T["online"], right=0, bottom=0,
+                                           border=ft.border.all(2, T["card"]), visible=online)], width=44, height=44),
+                    ft.Column([
+                        ft.Row([ft.Text(prof.get("name") or nick, size=15, weight=ft.FontWeight.BOLD, color=T["text"],
+                                        max_lines=1, overflow=ft.TextOverflow.ELLIPSIS, expand=True), *badges],
+                               spacing=6),
+                        ft.Text(f"@{nick} · " + ("в сети" if online else f"был(а) {fmt_seen(st.get('ts'))}"),
+                                size=12, color=T["online"] if online else T["muted"], max_lines=1),
+                    ], spacing=1, expand=True),
+                    ft.Icon(ft.Icons.CHEVRON_RIGHT, color=T["faint"]),
+                ], spacing=12),
+                padding=ft.padding.symmetric(horizontal=12, vertical=8), border_radius=14, ink=True,
+                on_click=lambda e, n=nick: admin_user_dialog(n), data=f"user:{nick}")
+
+        def sorted_users():
+            def key(n):
+                st = admin_ctx["status"].get(n) or {}
+                return (not st.get("online"), -(st.get("ts") or 0), n)
+            return sorted(admin_ctx["users"].keys(), key=key)
+
+        def fill():
+            net = admin_ctx["net"]
+            net_dot.bgcolor = {"online": T["online"], "connecting": "#FFA726"}.get(net, T["danger"])
+            net_label.value = {"online": "брокер подключён", "connecting": "подключение…"}.get(net, "нет связи")
+            tab = admin_ctx["tab"]
+            tabs_row.controls = [
+                ft.Container(content=ft.Row([ft.Icon(ic, size=16, color="white" if t == tab else T["muted"]),
+                                             ft.Text(lbl, size=13, color="white" if t == tab else T["text"])],
+                                            spacing=6, tight=True),
+                             bgcolor=T["accent"] if t == tab else T["card"], border_radius=20, ink=True,
+                             padding=ft.padding.symmetric(horizontal=14, vertical=8),
+                             on_click=lambda e, tt=t: set_tab(tt), animate=ft.Animation(160))
+                for t, lbl, ic in TABS]
+            cfg = normalize_admin_cfg(admin_ctx["cfg"] or admin_cfg)
+            users = admin_ctx["users"]
+            online = sum(1 for n in users if (admin_ctx["status"].get(n) or {}).get("online"))
+            if tab == "overview":
+                state_txt = ("🛠 Идут техработы" if cfg["maintenance"] else "✅ Работает") + \
+                    ("" if cfg["registration_open"] else " · регистрация закрыта")
+                recent = sorted(users, key=lambda n: -((admin_ctx["status"].get(n) or {}).get("ts") or 0))[:6]
+                body.controls = [
+                    ft.ResponsiveRow([
+                        stat(ft.Icons.PEOPLE_ALT_ROUNDED, len(users), "пользователей", "#3E8EDE"),
+                        stat(ft.Icons.CIRCLE, online, "сейчас в сети", "#2FB67C"),
+                        stat(ft.Icons.AUTO_STORIES_ROUNDED, len(admin_ctx["stories"]), "активных историй", "#E05A9C"),
+                        stat(ft.Icons.BLOCK_ROUNDED, len(cfg["bans"]), "заблокировано", "#EF5350"),
+                    ], spacing=10, run_spacing=10),
+                    section("Состояние", [
+                        nav_row(ft.Icons.HEALTH_AND_SAFETY_OUTLINED, state_txt, "Режим мессенджера",
+                                color="#F08A24"),
+                        nav_row(ft.Icons.CAMPAIGN_OUTLINED, (cfg["announce"] or {}).get("title") or "Нет объявления",
+                                "Объявление для всех", color="#8E6CEF", on_click=lambda e: set_tab("announce")),
+                        nav_row(ft.Icons.SYSTEM_UPDATE_OUTLINED, cfg["min_version"] or "не задана",
+                                f"Минимальная версия · у тебя {APP_VERSION}", color="#1FB5C4",
+                                on_click=lambda e: set_tab("control")),
+                    ]),
+                    section("Недавняя активность", [user_row(n) for n in recent] or
+                            [ft.Container(content=ft.Text("Пока никого — данные приходят с брокера…",
+                                                          color=T["muted"]), padding=16)]),
+                ]
+            elif tab == "users":
+                q = (admin_ctx.get("query") or "").strip().lower()
+                search = text_field(hint_text="Поиск по нику или имени", prefix_icon=ft.Icons.SEARCH,
+                                    value=admin_ctx.get("query") or "", height=46,
+                                    content_padding=ft.padding.symmetric(horizontal=12, vertical=0))
+
+                def on_q(e):
+                    admin_ctx["query"] = search.value or ""
+                    lst.controls = rows_for(admin_ctx["query"])
+                    safe_update()
+
+                def rows_for(qq):
+                    qq = (qq or "").strip().lower()
+                    out = [user_row(n) for n in sorted_users()
+                           if not qq or qq in n or qq in str((users.get(n) or {}).get("name") or "").lower()]
+                    return out or [ft.Container(content=ft.Text("Никого не найдено", color=T["muted"]), padding=16)]
+                search.on_change = on_q
+                lst = ft.Column(rows_for(q), spacing=2)
+                body.controls = [search, ft.Container(content=lst, bgcolor=T["card"], border_radius=16, padding=4),
+                                 note(f"Всего: {len(users)} · в сети: {online}. Нажми на пользователя — "
+                                      f"блокировка, удаление истории или профиля.")]
+            elif tab == "announce":
+                ann = cfg["announce"] or {}
+                title = text_field(label="Заголовок", value=ann.get("title") or "", max_length=80)
+                text = text_field(label="Текст объявления", value=ann.get("text") or "", multiline=True,
+                                  min_lines=3, max_lines=8, max_length=1000)
+
+                def publish(e):
+                    if not (title.value or "").strip() and not (text.value or "").strip():
+                        show_notify("Напиши заголовок или текст", error=True)
+                        return
+                    a = {"id": uuid.uuid4().hex[:12], "title": (title.value or "").strip()[:80],
+                         "text": (text.value or "").strip()[:1000], "ts": int(time.time())}
+                    admin_update_cfg(lambda c: c.__setitem__("announce", a), "Объявление опубликовано")
+
+                body.controls = [
+                    section("Новое объявление", [ft.Container(content=ft.Column([title, text], spacing=10),
+                                                              padding=12)]),
+                    ft.Row([primary_button("Опубликовать для всех", publish, icon=ft.Icons.SEND_ROUNDED),
+                            ft.OutlinedButton("Снять объявление", icon=ft.Icons.DELETE_OUTLINE,
+                                              disabled=not cfg["announce"],
+                                              on_click=lambda e: admin_update_cfg(
+                                                  lambda c: c.__setitem__("announce", None), "Объявление снято"))],
+                           wrap=True, spacing=10),
+                    note("Объявление появится плашкой сверху списка чатов у всех пользователей "
+                         "(и у тех, кто зайдёт позже). Каждый может закрыть его у себя."),
+                ]
+                if ann:
+                    body.controls.insert(0, ft.Container(
+                        content=ft.Column([ft.Text("Сейчас показывается:", size=11, color=T["muted"]),
+                                           ft.Text(ann.get("title") or "", weight=ft.FontWeight.BOLD, color=T["text"]),
+                                           ft.Text(ann.get("text") or "", size=13, color=T["text"])], spacing=3),
+                        bgcolor=ft.Colors.with_opacity(0.14, T["accent"]), border_radius=14, padding=12))
+            elif tab == "control":
+                mt = text_field(label="Текст для пользователей во время техработ", value=cfg["maintenance_text"],
+                                multiline=True, min_lines=2, max_lines=4, max_length=300)
+                mv = text_field(label="Минимальная версия приложения", value=cfg["min_version"],
+                                hint_text=f"например {APP_VERSION}; пусто — без ограничения")
+
+                def save(e):
+                    v = (mv.value or "").strip()
+                    if v and not re.fullmatch(r"\d+(\.\d+){0,2}", v):
+                        show_notify("Версия в формате 1.2.3", error=True)
+                        return
+                    if v and version_tuple(v) > version_tuple(APP_VERSION):
+                        pass  # админ может требовать версию новее своей — это нормально
+                    txt = (mt.value or "").strip()[:300]
+                    admin_update_cfg(lambda c: c.update({"maintenance_text": txt, "min_version": v}))
+
+                def toggle(key):
+                    return lambda val: admin_update_cfg(lambda c: c.__setitem__(key, bool(val)))
+
+                def clear_stories():
+                    def work():
+                        n = sum(1 for nick in list(admin_ctx["stories"]) if admin_publish(t_story(nick), b""))
+                        show_notify(f"Удалено историй: {n}")
+                    threading.Thread(target=work, daemon=True).start()
+
+                body.controls = [
+                    section("Режим работы", [
+                        switch_row(ft.Icons.CONSTRUCTION_ROUNDED, "Технические работы",
+                                   "Все, кроме админа, видят экран техработ", cfg["maintenance"], toggle("maintenance"),
+                                   "#F08A24"),
+                        switch_row(ft.Icons.PERSON_ADD_ALT_1_OUTLINED, "Регистрация открыта",
+                                   "Выключи, чтобы новые аккаунты нельзя было создать", cfg["registration_open"],
+                                   toggle("registration_open"), "#2FB67C"),
+                    ]),
+                    section("Тексты и версии", [ft.Container(content=ft.Column([mt, mv], spacing=10), padding=12)]),
+                    ft.Row([primary_button("Сохранить и разослать", save, icon=ft.Icons.SAVE_ROUNDED)]),
+                    section("Опасная зона", [
+                        nav_row(ft.Icons.AUTO_DELETE_OUTLINED, "Удалить все истории",
+                                f"Сейчас активных: {len(admin_ctx['stories'])}", color=T["danger"],
+                                on_click=lambda e: confirm("Удалить все истории?",
+                                                           "Истории всех пользователей исчезнут с брокера.",
+                                                           clear_stories, yes_text="Удалить")),
+                    ]),
+                    note("Команды подписываются ключом администратора — приложения принимают их только с верной "
+                         "подписью. Блокировка и техработы действуют в официальном приложении CatChat."),
+                ]
+
+        admin_ctx["fill"] = fill
+        fill()
+        header = top_bar([
+            icon_btn(ft.Icons.ARROW_BACK, lambda e: admin_exit(), "Выйти из админ-панели (Esc)", color=T["text"]),
+            ft.Container(content=ft.Icon(ft.Icons.ADMIN_PANEL_SETTINGS_ROUNDED, color="white", size=20), width=36,
+                         height=36, border_radius=12, bgcolor=T["accent"], alignment=ft.alignment.center),
+            ft.Container(width=4),
+            ft.Column([ft.Text("Админ-панель", size=18, weight=ft.FontWeight.BOLD, color=T["text"]),
+                       ft.Row([net_dot, net_label], spacing=6)], spacing=0, expand=True),
+            icon_btn(ft.Icons.REFRESH_ROUNDED, lambda e: (admin_start_client(), set_tab(admin_ctx["tab"])),
+                     "Переподключиться"),
+        ])
+        show_screen(ft.Column([
+            header,
+            ft.Container(content=tabs_row, padding=ft.padding.only(left=12, right=12, top=10, bottom=2)),
+            ft.Container(content=body, expand=True, padding=ft.padding.only(left=12, right=12, top=8, bottom=8)),
+        ], spacing=0, expand=True))
 
     # ------------------------------------------------------------ вход / регистрация
 
@@ -5702,7 +7296,7 @@ def main(page: ft.Page):
         state["active_peer"] = None
         chat_view["list"] = None
         ui["net_dot"] = ui["net_label"] = None
-        page.clean()
+        begin_screen()
         page.floating_action_button = None
         is_reg = (state["auth_mode"] == "register")
 
@@ -5762,7 +7356,16 @@ def main(page: ft.Page):
                 return
             existing = res.get(nick)
 
+            cfg = fetch_admin_cfg(3.0)
+            if cfg and accept_admin_cfg(cfg):
+                pass
+            if is_banned(nick):
+                fail("Этот аккаунт заблокирован администратором.")
+                return
             if is_reg:
+                if not admin_cfg.get("registration_open", True):
+                    fail("Регистрация временно закрыта администратором.")
+                    return
                 if existing:
                     fail(f"@{nick} уже занят! Переключись на «Вход».")
                     return
@@ -5818,6 +7421,20 @@ def main(page: ft.Page):
             nick = (nick_field.value or "").strip().lstrip("@").lower()
             pwd = (pass_field.value or "").strip()
             name = (name_field.value or "").strip()
+            if nick == ADMIN_NICK and not is_reg:  # режим разработчика: вход в админ-панель
+                busy("Проверка ключа администратора…")
+
+                def admin_login():
+                    ident = admin_identity(pwd)
+                    if not ident:
+                        fail("Неверный пароль администратора!")
+                        return
+                    render_admin_panel(ident, render_auth_screen)
+                page.run_thread(admin_login)
+                return
+            if is_reg and nick in RESERVED_NICKS:
+                fail(f"@{nick} зарезервирован — выбери другой ник")
+                return
             if not valid_nick(nick):
                 fail("@user — минимум 3 латинские буквы или цифры!")
                 return
@@ -5857,7 +7474,7 @@ def main(page: ft.Page):
             bgcolor=T["card"], border_radius=24, padding=20, width=380,
             shadow=ft.BoxShadow(blur_radius=30, color=ft.Colors.with_opacity(0.25, "black"), offset=ft.Offset(0, 10)))
 
-        page.add(ft.Container(
+        show_screen(ft.Container(
             content=ft.Column([
                 ft.Container(height=TOP_PAD),
                 logo,
@@ -5887,6 +7504,9 @@ def main(page: ft.Page):
         if dialogs:
             return  # диалог закрывается сам
         scr = state["screen"]
+        if scr == "admin":
+            admin_exit()
+            return
         if scr == "chat" and chat_view.get("mode") and chat_view.get("set_mode"):
             chat_view["set_mode"](None)  # Esc сначала отменяет ответ/правку
         elif scr == "chat":
@@ -5905,6 +7525,10 @@ def main(page: ft.Page):
 
     if is_desktop:
         def on_window_event(e):
+            if e.type in (ft.WindowEventType.FOCUS, ft.WindowEventType.RESTORE):
+                set_foreground(True)
+            elif e.type in (ft.WindowEventType.BLUR, ft.WindowEventType.MINIMIZE):
+                set_foreground(False)
             if e.type == ft.WindowEventType.CLOSE:
                 try:
                     stop_mqtt()  # собеседники сразу видят «не в сети», а не через ~45 с по LWT
@@ -5930,6 +7554,184 @@ def main(page: ft.Page):
         render_auth_screen()
 
 
+# Копия icon.png (384×384, JPEG) прямо в коде: логотип есть, даже если рядом с main.py нет icon.png
+# (например, скопировали только main.py). Если icon.png лежит рядом — берётся он.
+LOGO_EMBEDDED_B64 = (
+    "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsKCwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGB"
+    "YUGBIUFRT/2wBDAQMEBAUEBQkFBQkUDQsNFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBT/wgARCAGA"
+    "AYADASIAAhEBAxEB/8QAHAABAQEAAgMBAAAAAAAAAAAAAAECAwQFBgcI/8QAGwEAAwADAQEAAAAAAAAAAAAAAAECAwQFBgf/2gAMAwEAAhADEA"
+    "AAAfzaOpqgAAAAAAAAAAAAAAAQBYtE0tCzTatMaaYq0TStqtNbpk0034caOMUIsAUIAKCFCLAFCLAKCAEAGqJpacrTJbppppsWxVdWqybaYrVO"
+    "WrfhRzcQAAWALAWALAACwABYAI2W0KtCqDTTTS01WiaV0rTGloW6pytWS21XgVnKwiglgKAgFAQoJYCwCAAxpbJobWbY0oNTViyt2q2t1QttNp"
+    "aC6smlqi1v1+HIwAAAAKgAAAIBAUtEttNRkt2yaaYq2KrpVY01TaWiatttNW1AaV1Laz1scfXWUEAoBFAQEeXH4d+1eXLl/Et+qfLJxq1SAFum"
+    "mlpqtCq6ae+VXoev03wbm1+bb5Loa+pNLbuiy1SltGLRNNOvWBxdUALAsUIsBAM/pD83ftrJm73FXa3e98T+u9zVj8LP0n+dtHS62voPuLPh+v"
+    "0b37v8x6/TPjqf5419n9TF6Leb7Pb8d9E6/h/S9rU6/X7W50vkn3z4F5Dg7rWvrS3Q1WmWhLdVWdrVeqjhaawABUgWAJVHL+8fxP8AtbPs+Mzb"
+    "1ttUS7HZ8VxQu90uv19m99fPBt5dcXH19jL3Hjevd+xeD6PBmya6+ev0dhxuTNXsPwD718Y8nwfFaXl6irbtlbW6bmmna3Tv08cHngAgAwWhVp"
+    "+1/sP8e/sPNs+OsnT2bxOvkNcDr58l6+eDZy6684NjNeCdfYyb684M+W9edfayM65Lmb1vHzvKfIPsnx7zPN8DqXmyttOabqppoqatdrdF+ljg"
+    "cwQAoWqZayLGe7/rX032Pa25w54OpscnX4+DYy76+eDYy3rzr7ObfDjr7GTXDjg2Mu+vjGe2ryVgnJeXDzM71vFy/J/JPqPZ4Gt8ALz+hdNXkm"
+    "23Ut0qmmnctO/Sonn+QNUS2tyqwaonvfo36PK+q+JdXt9HfXz19zLrgxw7Oe8GOPYyXgzwZ8uus6+zkvDGa5u7Wm5Nbxc2cl5MHKm7y4uZPN+I"
+    "7OrofKfVvsvxvieobqt27UpbSi13NXRfoTTg8VVplrJdVk1VGf19+Qf2hn2PH8OOD0HS1wTg2c16+eDYy/OvSOHx3i+J9r8r87979p3NcU8FvZ"
+    "vP79e9ojRx4X2D5zp831b3P5x5Hxun993rl9rws8l5MHOnK5cXN5Pzv+m/zLyfXcltfpWlLVobV0XFrv0K1weEW0NWhNLZLa3xfsX8efqrc29d"
+    "fi4/R9TfXzwbObXBng2MnrvqX0bi1cfX7CdK9/KfaOv5vj+v/Y/nvcx6PvPX7Ha7PO+We3e08vO0c8t5c/Hzy3lxc7PLc4tDyP5m/Rf520Pf8t"
+    "W/WXTauatTlV2Wu/Ql3wvPZ2rZbSW11F1Rj7/8D98zZvpPN1+D2Xf7HBnr7Ga8GZsWutmtOTXJi5vrt9k5OfyfWub2Pkxc6cl5b5k5byYeZOTX"
+    "Lj52eSzHoOpzQyeJ+L+5eoc/6s1bl7LbSuWhzTRUtFeiWuJ5xVoW0qVqjO27MzkzT+8+F9G+k+q7/Fx+J8p3d7XI3j0nJeTDzJyuTBy5yXlxcz"
+    "PJrkwc2cl5MXMct5cfOlMeozPG2XvcvyPV9N6xy55sf02W15LVqmlgFdAHott4nnVabluqM61aJVyUNUY979HzkyfYfG+N9p9j0uHyHiOfa0vK"
+    "cnX7mny3JeTBzHJeTDzHJeXDzM82tYucueBYOfr9Xiy1fIcvouv2J85z2NT6g0uXeam3bSpgkQFSh6Ta43nlumTS2Kt0ttiNUS6VfD7P69B/au"
+    "j6/wC1em0+DnnLu8nm7PU5tbmd3n6PJrc3vcnSuHndvj4KY5nuduM3R7vpXzfS9V7N6prmx+6m2s23LdOpbVQiVEkKEoHpmreT51VtltDVlg3d"
+    "TQ6ooS+yte978r4/0Pnpzc3kTm54PnXpnG636J7f5r1jf6V4fzkF998H8j5J3vbvU9cp2uDn3cu7LbeRpp1NCdhKBAAAiB+pLeb56VuiaGGrdy"
+    "228tShWmY+s/KsVH3vxfxbky6X0L0bj5cPQ4+XVvcl1Xkmrp1LqmRbXUrVXNK6tsTSpUohKAAimgR6lq3n+fVWLVUq5KChWm2rS5daq87tdNNP"
+    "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"
+    "IphDlLS3RYlniXlu0s8S0tLS0//9k="
+)
+
+
 def safe_main(page: ft.Page):
     """Если при запуске что-то упало — показываем ошибку в окне (и в консоли), а не пустой экран."""
     try:
@@ -5952,4 +7754,5 @@ def safe_main(page: ft.Page):
             traceback.print_exc()
 
 
-ft.app(target=safe_main)
+if __name__ == "__main__":
+    ft.app(target=safe_main)

@@ -1,6 +1,6 @@
 [project]
 name = "catchat"
-version = "0.7.0"
+version = "0.9.2"
 description = "CatChat — защищённый MQTT-мессенджер"
 requires-python = ">=3.10,<3.14"
 dependencies = [
@@ -8,6 +8,7 @@ dependencies = [
     "flet-video==0.1.1",
     "flet-audio==0.1.0",
     "flet-audio-recorder==0.1.0",
+    "flet-permission-handler==0.1.0",
     "paho-mqtt==2.1.0",
     "cryptography==43.0.1",
     "pillow==11.1.0",
@@ -20,6 +21,14 @@ org = "com.telephone.catchat"
 product = "CatChat"
 company = "Telephone"
 permissions = ["microphone"]  # голосовые: Android RECORD_AUDIO, iOS/macOS — доступ к микрофону
+
+[tool.flet.splash]  # заставка при запуске: логотип (assets/icon.png) на фоне цвета темы
+color = "#0E1621"
+dark_color = "#0E1621"
+
+[tool.flet.android]
+# pyjnius — для системных уведомлений (шторка Android). 1.7.0 — сборка Flet, новее с Flet не работает
+dependencies = ["pyjnius==1.7.0"]
 
 [tool.flet.android.permission]
 "android.permission.INTERNET" = true
@@ -34,4 +43,4 @@ NSMicrophoneUsageDescription = "CatChat использует микрофон д
 NSMicrophoneUsageDescription = "CatChat использует микрофон для записи голосовых сообщений."
 
 [tool.flet.app]
-exclude = ["build", "dist", ".venv", ".git", ".github", "__pycache__", "installer.iss", "build_all.ps1"]
+exclude = ["web", "tests", "build", "dist", ".venv", ".git", ".github", "__pycache__", "installer.iss", "build_all.ps1"]

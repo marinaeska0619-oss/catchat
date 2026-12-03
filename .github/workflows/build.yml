@@ -37,7 +37,7 @@ jobs:
       - name: App icon
         run: mkdir -p assets && cp icon.png assets/icon.png   # flet build берёт иконку и заставку из assets/
       - name: Build APK
-        run: flet build apk --verbose --no-rich-output --skip-flutter-doctor
+        run: python build_native.py apk
       - uses: actions/upload-artifact@v4
         with:
           name: CatChat-android
@@ -64,14 +64,13 @@ jobs:
           New-Item -ItemType Directory -Force -Path assets | Out-Null
           Copy-Item icon.png assets/icon.png
       - name: Build Windows app
-        run: flet build windows --verbose --no-rich-output --skip-flutter-doctor
-      - name: Zip
-        shell: pwsh
-        run: Compress-Archive -Path build/windows/* -DestinationPath CatChat-windows.zip
+        run: python build_native.py windows
       - uses: actions/upload-artifact@v4
         with:
           name: CatChat-windows
-          path: CatChat-windows.zip
+          path: |
+            native-dist/CatChat_*_Windows_Portable.zip
+            native-dist/CatChat_*_Setup.exe
           if-no-files-found: error
 
   release:
@@ -86,4 +85,5 @@ jobs:
         with:
           files: |
             dist/CatChat-android/*.apk
-            dist/CatChat-windows/CatChat-windows.zip
+            dist/CatChat-windows/*.zip
+            dist/CatChat-windows/*.exe

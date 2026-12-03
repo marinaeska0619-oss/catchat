@@ -1,0 +1,113 @@
+"""Build CatChat APK/Windows from Python source, with matching package metadata.
+
+Usage: python build_native.py apk | windows | package-windows
+Flet/Flutter prerequisites are the same as .github/workflows/build.yml.
+Never put signing passwords or private keys in this file.
+"""
+import ast
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import zipfile
+
+ROOT = Path(__file__).resolve().parent
+
+
+def app_version():
+    tree = ast.parse((ROOT / "main.py").read_text(encoding="utf-8"))
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "APP_VERSION" for t in node.targets):
+            version = ast.literal_eval(node.value)
+            if isinstance(version, str) and re.fullmatch(r"\d+\.\d+\.\d+", version):
+                return version
+    raise ValueError("APP_VERSION missing or invalid")
+
+
+def project_for_build(text, version):
+    """Runtime-only metadata update: a main.py-only upgrade need not change main's TOML."""
+    text, count = re.subn(r'(?m)^version\s*=\s*"[^"\n]+"', f'version = "{version}"', text, count=1)
+    if count != 1:
+        raise ValueError("Project version not found")
+    # The web checkout contains node_modules, test databases and public site config.
+    # None of that belongs inside APK/EXE. Keep this working on native-only main too.
+    text = re.sub(r'(?m)^exclude\s*=\s*\[', 'exclude = ["web", "tests", "native-dist", ', text, count=1)
+    return text
+
+
+def build(platform):
+    version = app_version()
+    project = ROOT / "pyproject.toml"
+    original = project.read_bytes()
+    try:
+        project.write_text(project_for_build(original.decode("utf-8"), version), encoding="utf-8")
+        assets = ROOT / "assets"
+        assets.mkdir(exist_ok=True)
+        shutil.copyfile(ROOT / "icon.png", assets / "icon.png")
+        major, minor, patch = map(int, version.split("."))
+        subprocess.run(["flet", "build", platform, "--verbose", "--no-rich-output", "--skip-flutter-doctor",
+                        "--build-version", version, "--build-number", str(major * 10000 + minor * 100 + patch)],
+                       cwd=ROOT, check=True)
+    finally:
+        project.write_bytes(original)
+
+
+def package_windows():
+    version = app_version()
+    output = ROOT / "build" / "windows"
+    executable = next((p for p in output.glob("*.exe") if p.stem.lower() == "catchat"), None)
+    if executable is None:
+        raise FileNotFoundError("build/windows/catchat.exe not found; build Windows first")
+    artifacts = ROOT / "native-dist"
+    artifacts.mkdir(exist_ok=True)
+    with zipfile.ZipFile(artifacts / f"CatChat_{version}_Windows_Portable.zip", "w", zipfile.ZIP_DEFLATED) as z:
+        for path in sorted(output.rglob("*")):
+            if path.is_file():
+                z.write(path, Path("CatChat") / path.relative_to(output))
+    compiler = shutil.which("ISCC.exe") or str(Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) /
+                                                "Inno Setup 6" / "ISCC.exe")
+    if not Path(compiler).is_file():
+        raise FileNotFoundError("Inno Setup 6 is required to create Setup.exe; portable ZIP is ready")
+    # Per-user install: no administrator rights and no deletion of the user's history.
+    script = artifacts / "CatChat.iss"
+    script.write_text(f'''[Setup]
+AppId=CatChat.Telephone.Desktop
+AppName=CatChat
+AppVersion={version}
+AppPublisher=Tele-phone
+DefaultDirName={{localappdata}}\\Programs\\CatChat
+DefaultGroupName=CatChat
+PrivilegesRequired=lowest
+OutputDir={artifacts}
+OutputBaseFilename=CatChat_{version}_Setup
+Compression=lzma2
+SolidCompression=yes
+WizardStyle=modern
+UninstallDisplayIcon={{app}}\\{executable.name}
+[Files]
+Source: "{output}\\*"; DestDir: "{{app}}"; Flags: ignoreversion recursesubdirs createallsubdirs
+[Icons]
+Name: "{{group}}\\CatChat"; Filename: "{{app}}\\{executable.name}"
+Name: "{{userdesktop}}\\CatChat"; Filename: "{{app}}\\{executable.name}"; Tasks: desktopicon
+[Tasks]
+Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
+[Run]
+Filename: "{{app}}\\{executable.name}"; Description: "Launch CatChat"; Flags: nowait postinstall skipifsilent
+''', encoding="utf-8-sig")
+    subprocess.run([compiler, str(script)], cwd=ROOT, check=True)
+
+
+def main():
+    target = sys.argv[1] if len(sys.argv) == 2 else ""
+    if target not in ("apk", "windows", "package-windows"):
+        raise SystemExit("Usage: python build_native.py apk | windows | package-windows")
+    if target != "package-windows":
+        build(target)
+    if target in ("windows", "package-windows"):
+        package_windows()
+
+
+if __name__ == "__main__":
+    main()
