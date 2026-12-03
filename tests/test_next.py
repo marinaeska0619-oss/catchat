@@ -141,12 +141,9 @@ def test_native_simple_note_dialog_keeps_saved_data(app):
 
 @pytest.mark.parametrize('granted',[True,False])
 def test_android_test_notification_waits_for_permission(app,granted):
-    ctrl=Mock();ctrl.check_permission.return_value='denied';ctrl.request_permission.return_value='granted' if granted else 'denied'
-    fph=SimpleNamespace(PermissionHandler=lambda:ctrl,PermissionType=SimpleNamespace(NOTIFICATION='notification'),PermissionStatus=SimpleNamespace(GRANTED='granted'))
-    after=Mock();notify=Mock()
-    fn=nested(app,'ask_notification_permission',page=SimpleNamespace(platform=app.ft.PagePlatform.ANDROID,overlay=[]),
-              fph=fph,perm={'ctrl':None,'asked':False},safe_update=Mock(),show_notify=notify,
-              threading=SimpleNamespace(Thread=lambda target,**kw:SimpleNamespace(start=target)))
+    after=Mock();notify=Mock();request=Mock(return_value=granted)
+    fn=nested(app,'ask_notification_permission',page=SimpleNamespace(platform=app.ft.PagePlatform.ANDROID,web=False,run_thread=lambda target:target()),
+              request_android_permission=request,show_notify=notify)
     fn(force=True,after=after)
     assert after.called==granted
     assert notify.called!=granted
@@ -154,7 +151,7 @@ def test_android_test_notification_waits_for_permission(app,granted):
 
 def test_hotfix_metadata_and_main_only_builder():
     import build_native, pathlib, tomllib
-    assert build_native.app_build_number()==10001
+    assert build_native.app_build_number()==10002
     prepared=build_native.project_for_build('[project]\nversion="1.0.0"\ndependencies=["flet==0.28.3"]\n[tool.flet.app]\nexclude=["build"]\n','1.0.0')
     data=tomllib.loads(prepared)
     assert 'qrcode==7.4.2' in data['project']['dependencies']

@@ -418,7 +418,7 @@ index 0000000..d255962
 +    return dict(messages=len(messages), media=sum(m["type"] in ("image", "gif", "video", "voice", "file") for m in messages),
 +                links=sum(len(message_links(m)) for m in messages), senders=len({message_sender(m) for m in messages}))
 diff --git a/main.py b/main.py
-index 6a85232..6d4fa37 100644
+index 6a85232..1cf1751 100644
 --- a/main.py
 +++ b/main.py
 @@ -1,5 +1,10 @@
@@ -438,7 +438,7 @@ index 6a85232..6d4fa37 100644
      fph = None
 -APP_VERSION = "0.9.1"
 +APP_VERSION = "1.0.0"
-+APP_BUILD = 10001
++APP_BUILD = 10002
  
  #EMQX Cloud
  MQTT_HOST = os.getenv("CATCHAT_MQTT_HOST", "eebdf7ae.ala.asia-southeast1.emqxsl.com")
@@ -923,40 +923,90 @@ index 6a85232..6d4fa37 100644
  
      apply_theme()
      page.update()
-@@ -1741,9 +1978,15 @@ def main(page: ft.Page):
+@@ -1739,31 +1976,75 @@ def main(page: ft.Page):
+     notifier = None if page.web else SystemNotifier("android" if page.platform == ft.PagePlatform.ANDROID else "desktop")
+     app_state = {"fg": True}
      pending_notes: dict[str, int] = {}
-     perm = {"ctrl": None, "asked": False}
- 
+-    perm = {"ctrl": None, "asked": False}
+-
 -    def ask_notification_permission():
 -        """Android 13+: спросить разрешение на уведомления (один раз за запуск)."""
 -        if page.platform != ft.PagePlatform.ANDROID or fph is None or perm["asked"]:
-+    def ask_notification_permission(force=False, after=None):
-+        """Request first; test notifications must wait for the result, not race it."""
-+        if page.platform != ft.PagePlatform.ANDROID:
-+            if after:after()
-+            return
++    perm = {"ctrl": None, "auto_started": False}
++    permission_lock = threading.RLock()
++
++    def request_android_permission(kind, automatic=False):
++        """Serialize OS dialogs. Remember automatic prompts per installation, not account."""
++        if page.platform != ft.PagePlatform.ANDROID or page.web:
++            return True
 +        if fph is None:
-+            show_notify("Модуль разрешений не включён в APK", error=True)
++            return False
++        with permission_lock:
++            if perm["ctrl"] is None:
++                perm["ctrl"] = fph.PermissionHandler()
++                page.overlay.append(perm["ctrl"])
++                safe_update()
++            handler = perm["ctrl"]
++            permission = getattr(fph.PermissionType, kind)
++            status = handler.check_permission(permission, wait_timeout=10)
++            if status == fph.PermissionStatus.GRANTED:
++                return True
++            if status in (fph.PermissionStatus.PERMANENTLY_DENIED, fph.PermissionStatus.RESTRICTED):
++                return False  # Android requires a manual change in system settings.
++            # A timeout is not a denial: do not launch another dialog while its result is unknown.
++            if status is None:
++                return False
++            key = "android_permission_prompted_" + kind.lower()
++            if automatic and store.kv_get(key, False):
++                return False
++            status = handler.request_permission(permission, wait_timeout=60)
++            if status is not None:
++                store.kv_set(key, True)
++            return status == fph.PermissionStatus.GRANTED
++
++    def ask_android_permissions():
++        """Run only after the first screen is mounted; never block login or require settings."""
++        if page.platform != ft.PagePlatform.ANDROID or page.web or perm["auto_started"]:
 +            return
-+        if perm["asked"] and not force:
++        perm["auto_started"] = True
++        def run():
++            for kind in ("NOTIFICATION", "MICROPHONE", "CAMERA"):
++                try:
++                    request_android_permission(kind, automatic=True)
++                except Exception:
++                    traceback.print_exc()  # Failure of one permission must not skip the others.
++        page.run_thread(run)
++
++    def ask_notification_permission(force=False, after=None):
++        """Test notifications wait for permission; explicit actions may retry a previous denial."""
++        if page.platform != ft.PagePlatform.ANDROID or page.web:
++            if after:
++                after()
              return
-         perm["asked"] = True
- 
-@@ -1755,7 +1998,12 @@ def main(page: ft.Page):
-                     safe_update()
-                 st = perm["ctrl"].check_permission(fph.PermissionType.NOTIFICATION, wait_timeout=10)
-                 if st != fph.PermissionStatus.GRANTED:
+-        perm["asked"] = True
+-
+         def run():
+             try:
+-                if perm["ctrl"] is None:
+-                    perm["ctrl"] = fph.PermissionHandler()
+-                    page.overlay.append(perm["ctrl"])
+-                    safe_update()
+-                st = perm["ctrl"].check_permission(fph.PermissionType.NOTIFICATION, wait_timeout=10)
+-                if st != fph.PermissionStatus.GRANTED:
 -                    perm["ctrl"].request_permission(fph.PermissionType.NOTIFICATION, wait_timeout=60)
-+                    st = perm["ctrl"].request_permission(fph.PermissionType.NOTIFICATION, wait_timeout=60)
-+                if st != fph.PermissionStatus.GRANTED:
-+                    perm["asked"] = False
-+                    show_notify("Разреши уведомления CatChat в настройках телефона", error=True)
-+                elif after:
++                granted = request_android_permission("NOTIFICATION", automatic=not force)
++                if granted and after:
 +                    after()
++                elif not granted and force:
++                    show_notify("Разреши уведомления CatChat в настройках телефона", error=True)
              except Exception:
                  traceback.print_exc()
-         threading.Thread(target=run, daemon=True).start()
-@@ -1764,6 +2012,7 @@ def main(page: ft.Page):
+-        threading.Thread(target=run, daemon=True).start()
++                if force:
++                    show_notify("Не удалось запросить разрешение уведомлений", error=True)
++        page.run_thread(run)
+ 
+     def set_foreground(fg):
          app_state["fg"] = fg
          if fg and state.get("screen") == "chat" and state.get("active_peer"):
              clear_notes(state["active_peer"])
@@ -964,7 +1014,7 @@ index 6a85232..6d4fa37 100644
  
      def on_lifecycle(e):
          st = getattr(e, "state", None)
-@@ -1851,6 +2100,8 @@ def main(page: ft.Page):
+@@ -1851,6 +2132,8 @@ def main(page: ft.Page):
      WIDE_MIN = 860
  
      def is_wide():
@@ -973,7 +1023,7 @@ index 6a85232..6d4fa37 100644
          w, h = page.width or 0, page.height or 0
          if is_mobile:  # планшет / складной телефон: две панели, но не на телефоне в альбомной ориентации
              return w >= 900 and h >= 560
-@@ -1962,7 +2213,652 @@ def main(page: ft.Page):
+@@ -1962,7 +2245,648 @@ def main(page: ft.Page):
      def me():
          return state["user"]["username"]
  
@@ -1317,13 +1367,9 @@ index 6a85232..6d4fa37 100644
 +        open_dialog(dialog)
 +        def work():
 +            try:
-+                if fph is None:raise RuntimeError("Нет модуля разрешений")
-+                handler = perm.get("ctrl")
-+                if handler is None:
-+                    handler=fph.PermissionHandler();perm["ctrl"]=handler;page.overlay.append(handler);safe_update()
-+                for permission in (fph.PermissionType.CAMERA, fph.PermissionType.MICROPHONE):
-+                    if handler.request_permission(permission, wait_timeout=60)!=fph.PermissionStatus.GRANTED:
-+                        raise RuntimeError("Нет разрешения камеры или микрофона")
++                for permission in ("CAMERA", "MICROPHONE"):
++                    if not request_android_permission(permission):
++                        raise RuntimeError("Разреши камеру и микрофон в настройках телефона")
 +                if closed.is_set():return
 +                path=abs_path(f"{CACHE_REL}/circle_record_{uuid.uuid4().hex}.mp4")
 +                session.start(path)
@@ -1626,7 +1672,7 @@ index 6a85232..6d4fa37 100644
          if isinstance(nick, str) and nick.startswith("#"):
              g = store.get_group(nick[1:])
              return g["name"] if g else "Группа"
-@@ -2522,6 +3418,36 @@ def main(page: ft.Page):
+@@ -2522,6 +3446,36 @@ def main(page: ft.Page):
              show_notify(f"⚠ У {display_name(nick)} изменился ключ шифрования! Сверь отпечатки.", error=True)
          update_peer_ui(nick)
  
@@ -1663,7 +1709,7 @@ index 6a85232..6d4fa37 100644
      def heal_own_profile(payload):
          """Пароль брокера общий, поэтому кто угодно может стереть или подменить запись в реестре.
          Мы подписаны на свой профиль: если там пусто или чужой ключ — сразу публикуем свой заново."""
-@@ -2531,11 +3457,15 @@ def main(page: ft.Page):
+@@ -2531,11 +3485,15 @@ def main(page: ft.Page):
          if payload:
              try:
                  prof = json.loads(payload.decode("utf-8"))
@@ -1682,7 +1728,7 @@ index 6a85232..6d4fa37 100644
              return
          state["heal_ts"] = time.time()
          if publish_profile():
-@@ -2594,7 +3524,7 @@ def main(page: ft.Page):
+@@ -2594,7 +3552,7 @@ def main(page: ft.Page):
  
      def system_notify(peer, title, body, sender=None, force=False):
          """Системное уведомление (шторка / «тост»). Внутри приложения полосок снизу больше не показываем."""
@@ -1691,7 +1737,7 @@ index 6a85232..6d4fa37 100644
              return
          if app_state["fg"] and not force:
              if state["screen"] == "chat" and state["active_peer"] == peer:
-@@ -2762,6 +3692,14 @@ def main(page: ft.Page):
+@@ -2762,6 +3720,14 @@ def main(page: ft.Page):
          elif mtype == "group":
              return
  
@@ -1706,7 +1752,7 @@ index 6a85232..6d4fa37 100644
          # --- служебные пакеты
          if mtype in ("edit", "del", "react"):
              send_ack(sender, msg_id, "delivered")
-@@ -2811,7 +3749,7 @@ def main(page: ft.Page):
+@@ -2811,7 +3777,7 @@ def main(page: ft.Page):
          else:
              filename = safe_filename(meta.get("filename"))
              file_path = cache_write(f"{msg_id}_{filename}", data)
@@ -1715,7 +1761,7 @@ index 6a85232..6d4fa37 100644
          if isinstance(meta.get("reply"), dict):
              r = meta["reply"]
              keep["reply"] = {"id": str(r.get("id", ""))[:64], "sender": str(r.get("sender", ""))[:32],
-@@ -2827,10 +3765,11 @@ def main(page: ft.Page):
+@@ -2827,10 +3793,11 @@ def main(page: ft.Page):
              keep["group"] = gid
  
          is_open = state["screen"] == "chat" and state["active_peer"] == peer
@@ -1728,7 +1774,7 @@ index 6a85232..6d4fa37 100644
          store.add_message(msg)
          if new_chat and not gid:
              subscribe_peer(sender)
-@@ -2838,8 +3777,11 @@ def main(page: ft.Page):
+@@ -2838,8 +3805,11 @@ def main(page: ft.Page):
          send_ack(sender, msg_id, "delivered")
          if is_open and chat_view["list"] is not None:
              append_bubble(msg)
@@ -1741,7 +1787,7 @@ index 6a85232..6d4fa37 100644
          else:
              notify_incoming(peer, sender, msg)
              refresh_chats_list()
-@@ -2971,15 +3913,16 @@ def main(page: ft.Page):
+@@ -2971,15 +3941,16 @@ def main(page: ft.Page):
  
      def outbox_loop():
          while True:
@@ -1760,7 +1806,7 @@ index 6a85232..6d4fa37 100644
          if not is_group(peer) and is_banned(peer):
              show_notify("Пользователь заблокирован администратором", error=True)
              return False
-@@ -2993,9 +3936,14 @@ def main(page: ft.Page):
+@@ -2993,9 +3964,14 @@ def main(page: ft.Page):
          if not recipients:
              show_notify("В группе пока нет других участников — добавь кого-нибудь", error=True)
              return False
@@ -1776,7 +1822,7 @@ index 6a85232..6d4fa37 100644
          if is_group(peer):
              meta["group"] = peer[1:]
          frame_meta = dict(meta)
-@@ -3031,7 +3979,7 @@ def main(page: ft.Page):
+@@ -3031,7 +4007,7 @@ def main(page: ft.Page):
              page.run_thread(lambda: [deliver(msg_id, r, mtype, frame, now) for r in recipients])
          return True
  
@@ -1785,7 +1831,7 @@ index 6a85232..6d4fa37 100644
          """Служебный пакет (правка, удаление, реакция, группа) — тоже через outbox, чтобы точно дошёл."""
          recipients = recipients if recipients is not None else (peer_recipients(peer) or [])
          if not recipients:
-@@ -3039,8 +3987,8 @@ def main(page: ft.Page):
+@@ -3039,8 +4015,8 @@ def main(page: ft.Page):
          meta = dict(meta)
          if is_group(peer):
              meta["group"] = peer[1:]
@@ -1796,7 +1842,7 @@ index 6a85232..6d4fa37 100644
          frame = pack_frame(meta)
          for r in recipients:
              store.outbox_add(msg_id, r, ctype, b64e(frame), now)
-@@ -3249,7 +4197,8 @@ def main(page: ft.Page):
+@@ -3249,7 +4225,8 @@ def main(page: ft.Page):
          w = page.width or 420
          if is_wide() and state["screen"] == "chat":
              w -= left_width() + 1  # чат занимает только правую часть окна
@@ -1806,7 +1852,7 @@ index 6a85232..6d4fa37 100644
  
      def date_chip(ts):
          return ft.Row([ft.Container(
-@@ -3269,7 +4218,7 @@ def main(page: ft.Page):
+@@ -3269,7 +4246,7 @@ def main(page: ft.Page):
              return wrap
          is_me = (m["sender"] == me())
          meta = m.get("meta") if isinstance(m.get("meta"), dict) else {}
@@ -1815,7 +1861,7 @@ index 6a85232..6d4fa37 100644
          fg = T["bubble_out_text"] if is_me else T["text"]
          meta_color = ft.Colors.with_opacity(0.6, fg)
          accent_line = "#FFFFFF" if is_me and T["dark"] else T["accent"]
-@@ -3292,6 +4241,17 @@ def main(page: ft.Page):
+@@ -3292,6 +4269,17 @@ def main(page: ft.Page):
                          r, gif=g, title=display_name(m["sender"]), subtitle=fmt_day(m["ts"]) + ", " + fmt_time(m["ts"])))
              else:
                  content_widget = ft.Text("[изображение удалено]", size=13, color=meta_color, italic=True)
@@ -1833,7 +1879,7 @@ index 6a85232..6d4fa37 100644
          elif mtype == "video":
              vname = m.get("filename") or "video.mp4"
              content_widget = ft.Container(
-@@ -3332,7 +4292,11 @@ def main(page: ft.Page):
+@@ -3332,7 +4320,11 @@ def main(page: ft.Page):
              txt = m.get("text") or ""
              big = prefs.get("big_emoji", True) and is_emoji_only(txt)
              content_widget = ft.Text(txt, size=fs * 2.6 if big else fs, color=fg, selectable=True)
@@ -1845,7 +1891,7 @@ index 6a85232..6d4fa37 100644
          top = []
          if is_group(m["peer"]) and not is_me:  # в группе подписываем автора входящих
              ga, _ = AVATAR_GRADIENTS[int(hashlib.md5(m["sender"].encode()).hexdigest()[:4], 16) % len(AVATAR_GRADIENTS)]
-@@ -3403,7 +4367,7 @@ def main(page: ft.Page):
+@@ -3403,7 +4395,7 @@ def main(page: ft.Page):
          # переносится по ширине окна. Раньше ширина была жёстко 260 px, и на ПК длинные сообщения были «столбиком».
          pad = bubble_side_pad()
          row = [bubble]
@@ -1854,7 +1900,7 @@ index 6a85232..6d4fa37 100644
              row = [ft.Container(content=make_avatar_widget(m["sender"], avatar_path_of(m["sender"]), radius=15),
                                  on_click=lambda e, n=m["sender"]: open_profile(n), margin=ft.margin.only(right=6)),
                     ft.Column([bubble], spacing=0, expand=True, horizontal_alignment=ft.CrossAxisAlignment.START)]
-@@ -3437,7 +4401,7 @@ def main(page: ft.Page):
+@@ -3437,7 +4429,7 @@ def main(page: ft.Page):
          lst, peer = chat_view.get("list"), chat_view.get("peer")
          if lst is None or state["screen"] != "chat" or chat_view.get("oldest_ts") is None:
              return False
@@ -1863,7 +1909,7 @@ index 6a85232..6d4fa37 100644
          if lst.controls and getattr(lst.controls[0], "data", None) == "older":
              lst.controls.pop(0)
          if not older:
-@@ -3456,10 +4420,14 @@ def main(page: ft.Page):
+@@ -3456,10 +4448,14 @@ def main(page: ft.Page):
          if len(older) >= count:
              head.insert(0, older_button())
          lst.controls[0:0] = head
@@ -1879,7 +1925,7 @@ index 6a85232..6d4fa37 100644
              safe_update()
          return True
  
-@@ -3474,7 +4442,7 @@ def main(page: ft.Page):
+@@ -3474,7 +4470,7 @@ def main(page: ft.Page):
              show_notify("Сообщение не найдено (возможно, удалено)")
              return
          try:
@@ -1888,7 +1934,7 @@ index 6a85232..6d4fa37 100644
          except Exception:
              pass
  
-@@ -3490,14 +4458,25 @@ def main(page: ft.Page):
+@@ -3490,14 +4486,25 @@ def main(page: ft.Page):
                               border_radius=2)
          lbl = ft.Text(fmt_duration(meta.get("dur", 0)), size=11, color=meta_color)
          chat_view.setdefault("voice_ui", {})[m["id"]] = (icon, bar, lbl, meta.get("dur", 0))
@@ -1915,7 +1961,7 @@ index 6a85232..6d4fa37 100644
      def voice_ui_update(pos_ms=None):
          ui_ = chat_view.get("voice_ui", {}).get(voice["id"])
          if not ui_:
-@@ -3556,17 +4535,25 @@ def main(page: ft.Page):
+@@ -3556,17 +4563,25 @@ def main(page: ft.Page):
              voice["state"] = st
              voice_ui_update()
              if st == "completed":
@@ -1944,7 +1990,7 @@ index 6a85232..6d4fa37 100644
          voice.update({"id": msg_id, "ctrl": ctrl, "state": "playing", "dur": 0})
          page.overlay.append(ctrl)
          voice_ui_update()
-@@ -3628,7 +4615,13 @@ def main(page: ft.Page):
+@@ -3628,7 +4643,13 @@ def main(page: ft.Page):
                                           bgcolor=ft.Colors.with_opacity(0.25, T["accent"]) if em == my_r else None,
                                           on_click=act(lambda x=em: toggle_reaction(m["id"], x)))
                              for em in REACTIONS], wrap=True, spacing=2, alignment=ft.MainAxisAlignment.CENTER)
@@ -1959,7 +2005,7 @@ index 6a85232..6d4fa37 100644
          if can_send:
              items.append(item(ft.Icons.REPLY_ROUNDED, "Ответить", lambda: start_reply(m["id"])))
          if m["type"] == "text":
-@@ -3699,25 +4692,29 @@ def main(page: ft.Page):
+@@ -3699,25 +4720,29 @@ def main(page: ft.Page):
              actions=[ft.TextButton("Отмена", on_click=lambda e: close_dialog())]))
  
      def append_bubble(msg):
@@ -1996,7 +2042,7 @@ index 6a85232..6d4fa37 100644
          rows = store.unread_incoming(peer, me())
          if prefs.get("send_read", True):
              for r in rows:
-@@ -3808,6 +4805,10 @@ def main(page: ft.Page):
+@@ -3808,6 +4833,10 @@ def main(page: ft.Page):
  
      @locked
      def render_chat_room(peer_nick):
@@ -2007,7 +2053,7 @@ index 6a85232..6d4fa37 100644
          close_layer(update=False)
          state["screen"] = "chat"
          state["active_peer"] = peer_nick
-@@ -3815,11 +4816,14 @@ def main(page: ft.Page):
+@@ -3815,11 +4844,14 @@ def main(page: ft.Page):
          page.floating_action_button = None
          fs = int(appearance.get("font_size") or 15)
  
@@ -2024,7 +2070,7 @@ index 6a85232..6d4fa37 100644
          grp = group_of(peer_nick)
          can_send = peer_recipients(peer_nick) is not None
          msgs = store.messages(peer_nick, HISTORY_PAGE)
-@@ -3830,6 +4834,7 @@ def main(page: ft.Page):
+@@ -3830,6 +4862,7 @@ def main(page: ft.Page):
                  chat_view["last_day"] = d
              chat_list.controls.append(build_bubble(m))
          chat_view["oldest_ts"] = msgs[0]["ts"] if msgs else None
@@ -2032,7 +2078,7 @@ index 6a85232..6d4fa37 100644
          chat_view["first_day"] = day_key(msgs[0]["ts"]) if msgs else None
          if len(msgs) >= HISTORY_PAGE:
              chat_list.controls.insert(0, older_button())
-@@ -3845,13 +4850,43 @@ def main(page: ft.Page):
+@@ -3845,13 +4878,43 @@ def main(page: ft.Page):
                  bgcolor=ft.Colors.with_opacity(0.35, "black"), border_radius=18, padding=20,
                  margin=ft.margin.only(top=60, left=40, right=40)))
  
@@ -2076,7 +2122,7 @@ index 6a85232..6d4fa37 100644
          # ---- режим ответа / правки (полоска над полем ввода)
          mode_title = ft.Text("", size=13, weight=ft.FontWeight.BOLD, color=T["accent"], max_lines=1)
          mode_text = ft.Text("", size=12, color=T["muted"], max_lines=1, overflow=ft.TextOverflow.ELLIPSIS)
-@@ -3903,6 +4938,8 @@ def main(page: ft.Page):
+@@ -3903,6 +4966,8 @@ def main(page: ft.Page):
                  return
              if send_outgoing(peer_nick, "text", text=text, meta=take_reply_meta()):
                  msg_input.value = ""
@@ -2085,7 +2131,7 @@ index 6a85232..6d4fa37 100644
                  set_mode(None)
                  safe_update()
                  try:
-@@ -3911,6 +4948,9 @@ def main(page: ft.Page):
+@@ -3911,6 +4976,9 @@ def main(page: ft.Page):
                      pass
  
          def on_typing(e):
@@ -2095,7 +2141,7 @@ index 6a85232..6d4fa37 100644
              if (msg_input.value or "").strip():
                  send_typing(peer_nick)
  
-@@ -3960,6 +5000,13 @@ def main(page: ft.Page):
+@@ -3960,6 +5028,13 @@ def main(page: ft.Page):
          menu = ft.PopupMenuButton(
              icon=ft.Icons.MORE_VERT, icon_color=T["muted"], tooltip="Ещё",
              items=menu_items + [
@@ -2109,7 +2155,16 @@ index 6a85232..6d4fa37 100644
                  ft.PopupMenuItem(),
                  ft.PopupMenuItem(text="Очистить историю", icon=ft.Icons.CLEANING_SERVICES_OUTLINED,
                                   on_click=lambda e: ask_clear_history(peer_nick)),
-@@ -4084,6 +5131,7 @@ def main(page: ft.Page):
+@@ -4017,7 +5092,7 @@ def main(page: ft.Page):
+                     show_notify("Запись голоса на этом устройстве недоступна", error=True)
+                     return
+                 try:
+-                    if not ctrl.has_permission():
++                    if not request_android_permission("MICROPHONE") or not ctrl.has_permission():
+                         show_notify("Нет доступа к микрофону — разреши его в настройках системы", error=True)
+                         return
+                     path = abs_path(f"{CACHE_REL}/rec_{uuid.uuid4().hex[:10]}.m4a")
+@@ -4084,6 +5159,7 @@ def main(page: ft.Page):
                      icon_btn(ft.Icons.EMOJI_EMOTIONS_OUTLINED, toggle_panel, "Эмодзи и GIF"),
                      msg_input,
                      attach,
@@ -2117,7 +2172,7 @@ index 6a85232..6d4fa37 100644
                      icon_btn(ft.Icons.MIC_NONE_ROUNDED, start_rec, f"Голосовое (до {VOICE_MAX_SEC // 60} мин)")
                      if voice_ok else ft.Container(),
                  ], spacing=0, vertical_alignment=ft.CrossAxisAlignment.END),
-@@ -4094,9 +5142,9 @@ def main(page: ft.Page):
+@@ -4094,9 +5170,9 @@ def main(page: ft.Page):
                           ink=True),
          ], spacing=8, vertical_alignment=ft.CrossAxisAlignment.END)
          if can_send:
@@ -2129,7 +2184,7 @@ index 6a85232..6d4fa37 100644
                                                            text_align=ft.TextAlign.CENTER), padding=12,
                                            alignment=ft.alignment.center)]
          composer = ft.Container(
-@@ -4111,7 +5159,14 @@ def main(page: ft.Page):
+@@ -4111,7 +5187,14 @@ def main(page: ft.Page):
                                  ft.Text("Ключ собеседника изменился — нажми 🔒 и сверь отпечаток", size=12,
                                          color="white", expand=True)], spacing=8),
                  bgcolor="#B71C1C", padding=ft.padding.symmetric(horizontal=12, vertical=8)))
@@ -2145,7 +2200,7 @@ index 6a85232..6d4fa37 100644
          chat_col = ft.Column(parts, spacing=0, expand=True)
          clear_notes(peer_nick)
          layout["wide"] = is_wide()
-@@ -4738,7 +5793,10 @@ def main(page: ft.Page):
+@@ -4738,7 +5821,10 @@ def main(page: ft.Page):
          u, ident = state["user"], state["identity"]
          p = {"v": 3, "username": u["username"], "name": u["name"], "auth": u["auth"],
               "enc_pub": ident["enc_pub"], "sign_pub": ident["sign_pub"], "key_blob": u["key_blob"],
@@ -2157,7 +2212,7 @@ index 6a85232..6d4fa37 100644
          if u.get("terms_version"):
              p["terms"] = {"v": u["terms_version"], "ts": u.get("terms_accepted_at")}
          if u.get("bio"):
-@@ -4750,6 +5808,9 @@ def main(page: ft.Page):
+@@ -4750,6 +5836,9 @@ def main(page: ft.Page):
          return sign_profile(p, ident)
  
      def publish_profile():
@@ -2167,7 +2222,7 @@ index 6a85232..6d4fa37 100644
          return claim_profile(build_registry_profile())
  
      # ------------------------------------------------------------ соглашение
-@@ -4765,6 +5826,10 @@ def main(page: ft.Page):
+@@ -4765,11 +5854,14 @@ def main(page: ft.Page):
          return state["user"].get("terms_version") != TERMS_VERSION
  
      def enter_app():
@@ -2178,7 +2233,23 @@ index 6a85232..6d4fa37 100644
          start_mqtt()
          render_chats_list()
          if blocked_reason():
-@@ -4982,6 +6047,7 @@ def main(page: ft.Page):
+             apply_admin_effects()  # бан / техработы / старая версия — по последней известной конфигурации
+-        ask_notification_permission()
+         page.run_thread(refresh_contacts)
+ 
+     def logout_and_wipe():
+@@ -4782,7 +5874,9 @@ def main(page: ft.Page):
+                 cache_remove(rel)
+         cache_remove(u.get("avatar_path"))
+         # настройки устройства (оформление, ключ GIPHY, id устройства) к аккаунту не относятся — сохраняем
+-        keep = {k: store.kv_get(k) for k in ("appearance", "giphy_key", "device_id", "prefs")}
++        keep = {k: store.kv_get(k) for k in ("appearance", "giphy_key", "device_id", "prefs",
++                "android_permission_prompted_notification", "android_permission_prompted_microphone",
++                "android_permission_prompted_camera")}
+         store.wipe()
+         for k, v in keep.items():
+             if v is not None:
+@@ -4982,6 +6076,7 @@ def main(page: ft.Page):
              bgcolor=T["card"], border_radius=18, padding=16, ink=True, on_click=go_sub("profile"))
  
          return [
@@ -2186,7 +2257,7 @@ index 6a85232..6d4fa37 100644
              profile_card,
              section("Аккаунт", [
                  nav_row(ft.Icons.PERSON_OUTLINE, "Профиль", "Фото, ник, о себе", go_sub("profile"), "#3E8EDE"),
-@@ -5020,8 +6086,20 @@ def main(page: ft.Page):
+@@ -5020,8 +6115,20 @@ def main(page: ft.Page):
          ]
  
      # ---------------- профиль
@@ -2207,7 +2278,7 @@ index 6a85232..6d4fa37 100644
  
          def handle_avatar(path):
              data = compress_image_bytes(path, max_size=512, quality=82)
-@@ -5055,6 +6133,9 @@ def main(page: ft.Page):
+@@ -5055,6 +6162,9 @@ def main(page: ft.Page):
          save_btn = primary_button("Сохранить", icon=ft.Icons.CHECK)
  
          def save(e=None):
@@ -2217,7 +2288,7 @@ index 6a85232..6d4fa37 100644
              new_name = (name_field.value or "").strip()
              new_bio = (bio_field.value or "").strip()[:BIO_MAX]
              if not new_name:
-@@ -5066,7 +6147,9 @@ def main(page: ft.Page):
+@@ -5066,7 +6176,9 @@ def main(page: ft.Page):
              safe_update()
  
              def go():
@@ -2227,7 +2298,7 @@ index 6a85232..6d4fa37 100644
                  show_notify("Профиль сохранён" if ok else "Сохранено локально, сервер не ответил", error=not ok)
                  save_btn.disabled = False
                  safe_update()
-@@ -5084,6 +6167,7 @@ def main(page: ft.Page):
+@@ -5084,6 +6196,7 @@ def main(page: ft.Page):
  
          has_photo = bool(u.get("avatar_path"))
          return [
@@ -2235,7 +2306,7 @@ index 6a85232..6d4fa37 100644
              ft.Container(content=ft.Column([
                  ft.Container(content=make_avatar_widget(u["username"], u.get("avatar_path"), radius=56),
                               on_click=lambda e: open_image(u["avatar_path"], fname="avatar.jpg",
-@@ -5115,9 +6199,21 @@ def main(page: ft.Page):
+@@ -5115,9 +6228,21 @@ def main(page: ft.Page):
          if notifier is None:
              show_notify("В браузере системные уведомления недоступны", error=True)
              return
@@ -2260,7 +2331,7 @@ index 6a85232..6d4fa37 100644
  
      def settings_notifications():
          def toggle(key):
-@@ -5140,6 +6236,7 @@ def main(page: ft.Page):
+@@ -5140,6 +6265,7 @@ def main(page: ft.Page):
          rows.append(switch_row(ft.Icons.TAB_OUTLINED, "Счётчик в заголовке окна", "(3) CatChat — сколько непрочитанных",
                                 prefs.get("title_badge", True), toggle("title_badge"), "#3E8EDE"))
          return [
@@ -2268,7 +2339,7 @@ index 6a85232..6d4fa37 100644
              section("Сообщения", rows),
              section("", [nav_row(ft.Icons.PLAY_CIRCLE_OUTLINE, "Проверить уведомление", None, test_notification,
                                   "#2FB67C")]),
-@@ -5217,6 +6314,9 @@ def main(page: ft.Page):
+@@ -5217,6 +6343,9 @@ def main(page: ft.Page):
                  switch_row(ft.Icons.EMOJI_EMOTIONS_OUTLINED, "Крупные эмодзи",
                             "Сообщение из 1–3 эмодзи — большим размером", prefs.get("big_emoji", True),
                             toggle_pref("big_emoji"), "#FFB300"),
@@ -2278,7 +2349,7 @@ index 6a85232..6d4fa37 100644
                  nav_row(ft.Icons.FORMAT_SIZE, "Размер шрифта и фон чата", "Настраивается в «Оформлении»",
                          lambda e: render_appearance_screen(), "#8E6CEF"),
              ]),
-@@ -5548,7 +6648,10 @@ def main(page: ft.Page):
+@@ -5548,7 +6677,10 @@ def main(page: ft.Page):
          def picked(path, name):
              try:
                  with open(path, "rb") as f:
@@ -2290,7 +2361,7 @@ index 6a85232..6d4fa37 100644
              except Exception:
                  show_notify("Не удалось прочитать файл", error=True)
                  return
-@@ -5569,7 +6672,11 @@ def main(page: ft.Page):
+@@ -5569,7 +6701,11 @@ def main(page: ft.Page):
                  if data.get("owner") != me():
                      fail(f"Это копия другого аккаунта (@{data.get('owner')})")
                      return
@@ -2303,7 +2374,7 @@ index 6a85232..6d4fa37 100644
                  close_dialog()
                  show_notify(f"Восстановлено сообщений: {added}")
                  rerender_settings("data")
-@@ -6170,6 +7277,7 @@ def main(page: ft.Page):
+@@ -6170,6 +7306,7 @@ def main(page: ft.Page):
  
      @locked
      def render_chats_list():
@@ -2311,7 +2382,7 @@ index 6a85232..6d4fa37 100644
          close_layer(update=False)
          state["screen"] = "chats"
          state["active_peer"] = None
-@@ -6202,7 +7310,7 @@ def main(page: ft.Page):
+@@ -6202,7 +7339,7 @@ def main(page: ft.Page):
      def build_chats_pane():
          """Колонка со списком чатов (шапка, поиск, истории, чаты). На ПК — левая часть окна."""
          wide = is_wide()
@@ -2320,7 +2391,7 @@ index 6a85232..6d4fa37 100644
          # размеры строки списка: (радиус аватарки, имя, превью, отступ по вертикали, расстояние между строками)
          av_r, name_fs, prev_fs, pad_v, row_gap = (24, 15, 13, 6, 1) if compact else (25, 16, 14, 7, 0)
          net = str(state["net"])  # сразу рисуем реальное состояние, а не «красную точку» до первого события сети
-@@ -6367,7 +7475,8 @@ def main(page: ft.Page):
+@@ -6367,7 +7504,8 @@ def main(page: ft.Page):
                  preview = f"{display_name(last['sender'])}: {preview}"
              elif last and is_group(peer) and last["sender"] == me_nick:
                  preview = f"Ты: {preview}"
@@ -2330,7 +2401,7 @@ index 6a85232..6d4fa37 100644
              meta_row = [ft.Text(fmt_list_time(ts) if last else "", size=12,
                                  color=T["accent"] if n else T["muted"])]
              preview_row = []
-@@ -6399,7 +7508,7 @@ def main(page: ft.Page):
+@@ -6399,7 +7537,7 @@ def main(page: ft.Page):
                                   on_click=lambda e, p=peer: open_profile(p), border_radius=28,
                                   tooltip="Профиль"),
                      ft.Column([
@@ -2339,7 +2410,7 @@ index 6a85232..6d4fa37 100644
                                          expand=True, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS, color=T["text"]),
                                  *meta_row], spacing=6),
                          ft.Row(preview_row, spacing=4),
-@@ -6407,19 +7516,24 @@ def main(page: ft.Page):
+@@ -6407,19 +7545,24 @@ def main(page: ft.Page):
                  ], spacing=10 if compact else 12),
                  padding=ft.padding.symmetric(horizontal=8, vertical=pad_v),
                  border_radius=12, data="sel" if selected else None,
@@ -2369,7 +2440,7 @@ index 6a85232..6d4fa37 100644
                  controls.append(chat_item(ts, peer, last))
              if not items:
                  controls.append(ft.Container(
-@@ -7158,6 +8272,8 @@ def main(page: ft.Page):
+@@ -7158,6 +8301,8 @@ def main(page: ft.Page):
                               "key_blob": existing["key_blob"], "hide_online": False,
                               "hide_search": bool(existing.get("privacy", {}).get("hide_search")),
                               "avatar_path": avatar, "bio": str(existing.get("bio") or "")[:BIO_MAX],
@@ -2378,7 +2449,7 @@ index 6a85232..6d4fa37 100644
                               "terms_version": (existing.get("terms") or {}).get("v"),
                               "terms_accepted_at": (existing.get("terms") or {}).get("ts")}
              if needs_kdf_upgrade(existing.get("auth")) or needs_kdf_upgrade(existing.get("key_blob")):
-@@ -7275,6 +8391,10 @@ def main(page: ft.Page):
+@@ -7275,6 +8420,10 @@ def main(page: ft.Page):
                  render_chats_list()
  
      page.on_keyboard_event = on_key
@@ -2389,7 +2460,15 @@ index 6a85232..6d4fa37 100644
  
      if is_desktop:
          def on_window_event(e):
-@@ -7507,4 +8627,5 @@ def safe_main(page: ft.Page):
+@@ -7305,6 +8454,7 @@ def main(page: ft.Page):
+             enter_app()
+     else:
+         render_auth_screen()
++    ask_android_permissions()
+ 
+ 
+ # Копия icon.png (384×384, JPEG) прямо в коде: логотип есть, даже если рядом с main.py нет icon.png
+@@ -7507,4 +8657,5 @@ def safe_main(page: ft.Page):
              traceback.print_exc()
  
  

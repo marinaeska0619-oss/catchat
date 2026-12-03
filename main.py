@@ -67,7 +67,7 @@ try:  # разрешение на уведомления (Android 13+)
 except Exception:
     fph = None
 APP_VERSION = "1.0.0"
-APP_BUILD = 10001
+APP_BUILD = 10002
 
 #EMQX Cloud
 MQTT_HOST = os.getenv("CATCHAT_MQTT_HOST", "eebdf7ae.ala.asia-southeast1.emqxsl.com")
@@ -1976,37 +1976,69 @@ def main(page: ft.Page):
     notifier = None if page.web else SystemNotifier("android" if page.platform == ft.PagePlatform.ANDROID else "desktop")
     app_state = {"fg": True}
     pending_notes: dict[str, int] = {}
-    perm = {"ctrl": None, "asked": False}
+    perm = {"ctrl": None, "auto_started": False}
+    permission_lock = threading.RLock()
+
+    def request_android_permission(kind, automatic=False):
+        """Serialize OS dialogs. Remember automatic prompts per installation, not account."""
+        if page.platform != ft.PagePlatform.ANDROID or page.web:
+            return True
+        if fph is None:
+            return False
+        with permission_lock:
+            if perm["ctrl"] is None:
+                perm["ctrl"] = fph.PermissionHandler()
+                page.overlay.append(perm["ctrl"])
+                safe_update()
+            handler = perm["ctrl"]
+            permission = getattr(fph.PermissionType, kind)
+            status = handler.check_permission(permission, wait_timeout=10)
+            if status == fph.PermissionStatus.GRANTED:
+                return True
+            if status in (fph.PermissionStatus.PERMANENTLY_DENIED, fph.PermissionStatus.RESTRICTED):
+                return False  # Android requires a manual change in system settings.
+            # A timeout is not a denial: do not launch another dialog while its result is unknown.
+            if status is None:
+                return False
+            key = "android_permission_prompted_" + kind.lower()
+            if automatic and store.kv_get(key, False):
+                return False
+            status = handler.request_permission(permission, wait_timeout=60)
+            if status is not None:
+                store.kv_set(key, True)
+            return status == fph.PermissionStatus.GRANTED
+
+    def ask_android_permissions():
+        """Run only after the first screen is mounted; never block login or require settings."""
+        if page.platform != ft.PagePlatform.ANDROID or page.web or perm["auto_started"]:
+            return
+        perm["auto_started"] = True
+        def run():
+            for kind in ("NOTIFICATION", "MICROPHONE", "CAMERA"):
+                try:
+                    request_android_permission(kind, automatic=True)
+                except Exception:
+                    traceback.print_exc()  # Failure of one permission must not skip the others.
+        page.run_thread(run)
 
     def ask_notification_permission(force=False, after=None):
-        """Request first; test notifications must wait for the result, not race it."""
-        if page.platform != ft.PagePlatform.ANDROID:
-            if after:after()
+        """Test notifications wait for permission; explicit actions may retry a previous denial."""
+        if page.platform != ft.PagePlatform.ANDROID or page.web:
+            if after:
+                after()
             return
-        if fph is None:
-            show_notify("Модуль разрешений не включён в APK", error=True)
-            return
-        if perm["asked"] and not force:
-            return
-        perm["asked"] = True
-
         def run():
             try:
-                if perm["ctrl"] is None:
-                    perm["ctrl"] = fph.PermissionHandler()
-                    page.overlay.append(perm["ctrl"])
-                    safe_update()
-                st = perm["ctrl"].check_permission(fph.PermissionType.NOTIFICATION, wait_timeout=10)
-                if st != fph.PermissionStatus.GRANTED:
-                    st = perm["ctrl"].request_permission(fph.PermissionType.NOTIFICATION, wait_timeout=60)
-                if st != fph.PermissionStatus.GRANTED:
-                    perm["asked"] = False
-                    show_notify("Разреши уведомления CatChat в настройках телефона", error=True)
-                elif after:
+                granted = request_android_permission("NOTIFICATION", automatic=not force)
+                if granted and after:
                     after()
+                elif not granted and force:
+                    show_notify("Разреши уведомления CatChat в настройках телефона", error=True)
             except Exception:
                 traceback.print_exc()
-        threading.Thread(target=run, daemon=True).start()
+                if force:
+                    show_notify("Не удалось запросить разрешение уведомлений", error=True)
+        page.run_thread(run)
 
     def set_foreground(fg):
         app_state["fg"] = fg
@@ -2553,13 +2585,9 @@ def main(page: ft.Page):
         open_dialog(dialog)
         def work():
             try:
-                if fph is None:raise RuntimeError("Нет модуля разрешений")
-                handler = perm.get("ctrl")
-                if handler is None:
-                    handler=fph.PermissionHandler();perm["ctrl"]=handler;page.overlay.append(handler);safe_update()
-                for permission in (fph.PermissionType.CAMERA, fph.PermissionType.MICROPHONE):
-                    if handler.request_permission(permission, wait_timeout=60)!=fph.PermissionStatus.GRANTED:
-                        raise RuntimeError("Нет разрешения камеры или микрофона")
+                for permission in ("CAMERA", "MICROPHONE"):
+                    if not request_android_permission(permission):
+                        raise RuntimeError("Разреши камеру и микрофон в настройках телефона")
                 if closed.is_set():return
                 path=abs_path(f"{CACHE_REL}/circle_record_{uuid.uuid4().hex}.mp4")
                 session.start(path)
@@ -5064,7 +5092,7 @@ def main(page: ft.Page):
                     show_notify("Запись голоса на этом устройстве недоступна", error=True)
                     return
                 try:
-                    if not ctrl.has_permission():
+                    if not request_android_permission("MICROPHONE") or not ctrl.has_permission():
                         show_notify("Нет доступа к микрофону — разреши его в настройках системы", error=True)
                         return
                     path = abs_path(f"{CACHE_REL}/rec_{uuid.uuid4().hex[:10]}.m4a")
@@ -5834,7 +5862,6 @@ def main(page: ft.Page):
         render_chats_list()
         if blocked_reason():
             apply_admin_effects()  # бан / техработы / старая версия — по последней известной конфигурации
-        ask_notification_permission()
         page.run_thread(refresh_contacts)
 
     def logout_and_wipe():
@@ -5847,7 +5874,9 @@ def main(page: ft.Page):
                 cache_remove(rel)
         cache_remove(u.get("avatar_path"))
         # настройки устройства (оформление, ключ GIPHY, id устройства) к аккаунту не относятся — сохраняем
-        keep = {k: store.kv_get(k) for k in ("appearance", "giphy_key", "device_id", "prefs")}
+        keep = {k: store.kv_get(k) for k in ("appearance", "giphy_key", "device_id", "prefs",
+                "android_permission_prompted_notification", "android_permission_prompted_microphone",
+                "android_permission_prompted_camera")}
         store.wipe()
         for k, v in keep.items():
             if v is not None:
@@ -8425,6 +8454,7 @@ def main(page: ft.Page):
             enter_app()
     else:
         render_auth_screen()
+    ask_android_permissions()
 
 
 # Копия icon.png (384×384, JPEG) прямо в коде: логотип есть, даже если рядом с main.py нет icon.png
