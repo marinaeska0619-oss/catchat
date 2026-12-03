@@ -5,14 +5,20 @@
   "type": "module",
   "scripts": {
     "build": "esbuild src/app.js --bundle --minify --target=es2022 --outfile=static/app.js",
-    "test:browser": "node tests/browser.mjs"
+    "test:browser": "node tests/browser.mjs",
+    "build:surge": "node build-surge.mjs",
+    "test:surge": "node tests/surge.mjs",
+    "dev:surge": "node tests/static-server.mjs"
   },
   "dependencies": {
     "@noble/curves": "1.9.7",
-    "@noble/hashes": "1.8.0"
+    "@noble/hashes": "1.8.0",
+    "mqtt": "5.17.0"
   },
   "devDependencies": {
     "@playwright/test": "1.51.1",
-    "esbuild": "0.25.5"
+    "aedes": "1.2.0",
+    "esbuild": "0.25.5",
+    "ws": "8.23.1"
   }
 }

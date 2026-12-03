@@ -3,6 +3,8 @@ import * as C from "./crypto.js";
 const $ = (s, root = document) => root.querySelector(s);
 const $$ = (s, root = document) => [...root.querySelectorAll(s)];
 const app = $("#app");
+const directMqtt = globalThis.CATCHAT_STATIC_TRANSPORT || null;
+const storageKey = (nick) => (directMqtt ? directMqtt.storageKey(nick) : nick);
 const icons = {
   chat: '<path d="M21 11.5a8.5 8.5 0 0 1-8.5 8.5H4l-2 2V11.5a9.5 9.5 0 0 1 19 0Z"/><path d="M7 11h10M7 15h6"/>',
   search: '<circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/>',
@@ -86,10 +88,13 @@ function save() {
   if (!S.vault) return Promise.resolve();
   const key = S.key,
     nick = S.profile.username,
+    vaultAddress = storageKey(nick),
     snapshot = structuredClone(S.vault);
   saving = saving
     .catch(() => {})
-    .then(async () => disk("readwrite", nick, await C.seal(key, snapshot)));
+    .then(async () =>
+      disk("readwrite", vaultAddress, await C.seal(key, snapshot)),
+    );
   saving.catch(() =>
     toast(
       "Не удалось сохранить историю. Проверьте свободное место в браузере.",
@@ -99,6 +104,7 @@ function save() {
   return saving;
 }
 async function api(path, options = {}) {
+  if (directMqtt) return directMqtt.api(path, options);
   const r = await fetch("/api/" + path, {
     credentials: "same-origin",
     ...options,
@@ -173,7 +179,9 @@ function contact(peer) {
           username: peer,
           name: S.vault.groups[peer.slice(1)]?.name || "Группа",
         }
-      : S.vault?.contacts[peer];
+      : S.vault && Object.hasOwn(S.vault.contacts, peer)
+        ? S.vault.contacts[peer]
+        : undefined;
 }
 const name = (peer) => contact(peer)?.name || peer;
 const time = (ts) =>
@@ -210,9 +218,10 @@ function auth(mode = "login") {
   app.className = "";
   app.innerHTML = `<main class="auth-layout"><section class="auth-story"><a class="wordmark" href="/">${logo()} CatChat<span>●</span></a><div class="story-copy"><div class="eyebrow"><span class="live-dot"></span> МЕНЬШЕ ШУМА. БОЛЬШЕ БЛИЗОСТИ.</div><h1>Для тех,<br>кто <em>рядом.</em><br>Даже издалека.</h1><p>Делитесь моментами, говорите о важном<br>и просто будьте на связи. Это ваше место.</p><div class="illustration"><div class="orbit o1"></div><div class="orbit o2"></div><div class="cat-portrait">${logo()}</div><div class="float-note note-one">Ты как? <span>☀️</span><small>только что · ✓✓</small></div><div class="float-note note-two">Рядом. Всегда <span>♡</span></div><div class="spark s1">✳</div><div class="spark s2">✧</div></div></div><footer>${icon("shield")} Личное остаётся личным.<span>© 2026 CatChat</span></footer></section>
   <section class="auth-panel"><div class="auth-top"><span>${S.config.transport === "local" ? "АВТОНОМНЫЙ СЕРВЕР" : "CATСHAT · MQTT"}</span><button id="auth-theme" class="icon-btn" aria-label="Сменить тему">${icon("sun")}</button></div><div class="auth-card"><div class="small-logo">${logo()}</div><div class="eyebrow">ВАШЕ ТИХОЕ МЕСТО В ИНТЕРНЕТЕ</div><h2>${mode === "register" ? "Давайте знакомиться." : "С возвращением."}</h2><p class="muted">${mode === "register" ? "Самые тёплые разговоры начинаются с «привет»." : "Ваши люди уже где-то рядом."}</p><div class="auth-tabs"><button data-mode="login" class="${mode === "login" ? "active" : ""}">Вход</button><button data-mode="register" class="${mode === "register" ? "active" : ""}">Регистрация</button></div>
-  <form id="auth-form">${mode === "register" ? '<label>Как вас называть<input name="name" maxlength="80" autocomplete="nickname" placeholder="Ваше имя" required></label>' : ""}<label>Имя пользователя<div class="input-wrap"><span>@</span><input name="username" minlength="3" maxlength="32" autocomplete="username" pattern="[a-z0-9]{3,32}" placeholder="username" required></div></label><label>Пароль<div class="input-wrap"><input name="password" type="password" minlength="${mode === "register" ? 8 : 1}" maxlength="256" autocomplete="${mode === "register" ? "new-password" : "current-password"}" placeholder="${mode === "register" ? "Не менее 8 символов" : "Ваш надёжный пароль"}" required><button type="button" id="reveal" class="reveal" aria-label="Показать пароль">◉</button></div></label>${mode === "register" ? '<label class="checkbox"><input name="terms" type="checkbox" required><span>Принимаю <button type="button" id="terms">условия использования</button></span></label>' : '<p class="password-note">Пароль открывает ваши ключи. Восстановить его нельзя.</p>'}<p class="form-error" id="auth-error" role="alert"></p><button type="submit" class="primary auth-submit">${mode === "register" ? "Создать аккаунт" : "Войти в CatChat"} <span>↗</span></button></form><div class="secure-note">${icon("lock")} Сквозное шифрование. Никакой рекламы.</div>${S.config.transport === "local" ? '<div class="mode-note">Отдельный веб-сервер: аккаунты и сообщения не связаны с MQTT-приложением.</div>' : ""}</div><footer class="auth-bottom"><button id="privacy">О конфиденциальности</button><span>Сделано для настоящего общения <b>✳</b></span></footer></section></main>`;
+  <form id="auth-form">${mode === "register" ? '<label>Как вас называть<input name="name" maxlength="80" autocomplete="nickname" placeholder="Ваше имя" required></label>' : ""}<label>Имя пользователя<div class="input-wrap"><span>@</span><input name="username" minlength="3" maxlength="32" autocomplete="username" pattern="[a-z0-9]{3,32}" placeholder="username" required></div></label><label>Пароль<div class="input-wrap"><input name="password" type="password" minlength="${mode === "register" ? 8 : 1}" maxlength="256" autocomplete="${mode === "register" ? "new-password" : "current-password"}" placeholder="${mode === "register" ? "Не менее 8 символов" : "Ваш надёжный пароль"}" required><button type="button" id="reveal" class="reveal" aria-label="Показать пароль">◉</button></div></label>${mode === "register" ? '<label class="checkbox"><input name="terms" type="checkbox" required><span>Принимаю <button type="button" id="terms">условия использования</button></span></label>' : '<p class="password-note">Пароль открывает ваши ключи. Восстановить его нельзя.</p>'}<p class="form-error" id="auth-error" role="alert"></p><button type="submit" class="primary auth-submit">${mode === "register" ? "Создать аккаунт" : "Войти в CatChat"} <span>↗</span></button></form><div class="secure-note">${icon("lock")} Сквозное шифрование. Никакой рекламы.</div>${directMqtt ? '<div class="mode-note">Подключение напрямую к MQTT. Совместимо с CatChat v3.<br><button type="button" class="text-button" id="mqtt-settings">Настройки подключения</button></div>' : ""}${S.config.transport === "local" ? '<div class="mode-note">Отдельный веб-сервер: аккаунты и сообщения не связаны с MQTT-приложением.</div>' : ""}</div><footer class="auth-bottom"><button id="privacy">О конфиденциальности</button><span>Сделано для настоящего общения <b>✳</b></span></footer></section></main>`;
   $$("[data-mode]").forEach((b) => (b.onclick = () => auth(b.dataset.mode)));
   $("#privacy").onclick = terms;
+  $("#mqtt-settings")?.addEventListener("click", mqttSettings);
   $("#terms")?.addEventListener("click", terms);
   $("#auth-theme").onclick = toggleTheme;
   $("#reveal").onclick = () => {
@@ -256,7 +265,7 @@ function auth(mode = "login") {
       S.profile = profile;
       S.ident = ident;
       S.key = await C.vaultKey(ident);
-      const stored = await disk("readonly", username);
+      const stored = await disk("readonly", storageKey(username));
       S.vault = stored
         ? await C.unseal(S.key, stored)
         : {
@@ -269,6 +278,15 @@ function auth(mode = "login") {
             outbox: [],
             settings: { read: true, typing: true, notifications: false },
           };
+      if (directMqtt) {
+        S.vault.cursor = 0; // MQTT event IDs are local to this page connection.
+        const peers = [
+          ...Object.keys(S.vault.contacts),
+          ...Object.values(S.vault.groups).flatMap((g) => g.members),
+        ];
+        await directMqtt.watchPeers(peers);
+        S.config.online = directMqtt.online;
+      }
       S.generation++;
       S.peer = null;
       S.filter = "";
@@ -289,6 +307,38 @@ function auth(mode = "login") {
     }
   };
 }
+function mqttSettings() {
+  if (!directMqtt) return;
+  const config = directMqtt.config;
+  modal(
+    "Подключение MQTT",
+    `<p class="muted">Это доступ к брокеру, не пароль вашего аккаунта CatChat. В этой сборке клиентские MQTT-данные публичны. Изменения ниже действуют до обновления страницы.</p><form id="mqtt-form"><label>Адрес WSS<input name="url" type="url" value="${esc(config.url)}" required></label><label>MQTT-логин<input name="username" value="${esc(config.username)}" autocomplete="off"></label><label>MQTT-пароль<input name="password" type="password" value="${esc(config.password)}" autocomplete="off"></label><p class="form-error" id="mqtt-error"></p><button class="primary full">Проверить и подключиться</button></form>`,
+    (d) => {
+      $("#mqtt-form", d).onsubmit = async (e) => {
+        e.preventDefault();
+        const button = $(".primary", d);
+        button.disabled = true;
+        $("#mqtt-error", d).textContent = "";
+        try {
+          const f = new FormData(e.target);
+          await directMqtt.configure({
+            url: f.get("url").trim(),
+            username: f.get("username"),
+            password: f.get("password"),
+          });
+          await directMqtt.ensureConnected();
+          d.close();
+          toast("Соединение с MQTT установлено");
+        } catch (error) {
+          $("#mqtt-error", d).textContent = error.message;
+        } finally {
+          button.disabled = false;
+        }
+      };
+    },
+  );
+}
+
 function toggleTheme() {
   document.documentElement.classList.toggle("light");
   localStorage.setItem(
@@ -299,7 +349,8 @@ function toggleTheme() {
 if (localStorage.getItem("catchat-theme") === "light")
   document.documentElement.classList.add("light");
 async function getProfile(nick, refresh = false) {
-  if (!refresh && S.vault.contacts[nick]) return S.vault.contacts[nick];
+  if (!refresh && Object.hasOwn(S.vault.contacts, nick))
+    return S.vault.contacts[nick];
   const profile = await api("profile/" + nick);
   if (!(await C.verifyProfile(profile)))
     throw Error("Неверная подпись профиля @" + nick);
@@ -707,6 +758,8 @@ async function flushOutbox() {
   flushing = true;
   try {
     for (const item of [...S.vault.outbox]) {
+      if (directMqtt && item.lastSent && Date.now() - item.lastSent < 60000)
+        continue;
       try {
         await publish("inbox", item.peer, item.env);
         const m = S.vault.messages.find((m) => m.id === item.env.id);
@@ -714,7 +767,8 @@ async function flushOutbox() {
           if (m.status === "pending") m.status = "sent";
           m.failed = false;
         }
-        S.vault.outbox = S.vault.outbox.filter((i) => i !== item);
+        if (directMqtt) item.lastSent = Date.now();
+        else S.vault.outbox = S.vault.outbox.filter((i) => i !== item);
         await save();
       } catch (e) {
         const m = S.vault.messages.find((m) => m.id === item.env.id);
@@ -817,7 +871,8 @@ async function incoming(event) {
     return;
   }
   const env = JSON.parse(C.text.decode(raw));
-  if (env.to !== S.profile.username || !validNick(env.from)) return;
+  if (env.v !== 3 || env.to !== S.profile.username || !validNick(env.from))
+    return;
   const p = await getProfile(env.from);
   if (kind === "typing") {
     if (
@@ -830,7 +885,12 @@ async function incoming(event) {
   if (env.type === "ack") {
     if (await C.verify(p.sign_pub, env.sig, C.controlData(env))) {
       const m = S.vault.messages.find(
-        (m) => m.id === env.ref && m.from === S.profile.username,
+        (m) =>
+          m.id === env.ref &&
+          m.from === S.profile.username &&
+          (m.peer === env.from ||
+            (m.peer.startsWith("#") &&
+              S.vault.groups[m.peer.slice(1)]?.members.includes(env.from))),
       );
       if (
         m &&
@@ -838,6 +898,11 @@ async function incoming(event) {
         m.status !== "read"
       )
         m.status = env.status;
+      if (directMqtt && ["delivered", "read"].includes(env.status)) {
+        S.vault.outbox = S.vault.outbox.filter(
+          (item) => !(item.env.id === env.ref && item.peer === env.from),
+        );
+      }
     }
     return;
   }
@@ -854,6 +919,8 @@ async function incoming(event) {
   const { meta, data } = await C.decrypt(S.ident, env, p.sign_pub);
   let peer = env.from;
   if (meta.group) {
+    if (typeof meta.group !== "string" || !/^[a-f0-9]{16,32}$/.test(meta.group))
+      return;
     peer = "#" + meta.group;
     if (env.type === "group") {
       const gid = meta.group;

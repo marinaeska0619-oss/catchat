@@ -6,6 +6,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
+const staticMode = process.env.CATCHAT_STATIC_TEST === "1";
 const baseURL = process.env.CATCHAT_TEST_URL || "http://localhost:8001";
 let launch = { headless: true };
 if (process.env.CHROMIUM_PATH)
@@ -69,6 +70,11 @@ try {
     pb = await b.newPage();
   for (const page of [pa, pb]) {
     page.on("pageerror", (e) => errors.push(e.message));
+    if (staticMode)
+      page.on("request", (request) => {
+        if (new URL(request.url()).pathname.startsWith("/api/"))
+          errors.push("Static build called HTTP API");
+      });
     page.on("console", (m) => {
       if (m.type() === "error") console.error("PAGE:", m.text());
     });
@@ -214,6 +220,27 @@ try {
   await pb.locator('[data-story="' + alice + '"]').click();
   await expect(pb.locator(".story-view")).toContainText("Хороший день");
   await pb.locator("[data-close]").click();
+  // Binary story signatures must match the original Python v2 story format.
+  await pa.locator("#add-story").click();
+  await pa.locator("#story-form textarea").fill("Фото дня");
+  await pa.locator("#story-form [name=media]").setInputFiles({
+    name: "pixel.png",
+    mimeType: "image/png",
+    buffer: Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/kZkAAAAASUVORK5CYII=",
+      "base64",
+    ),
+  });
+  await pa.locator("#story-form .primary").click();
+  await expect(pa.locator("#modal")).not.toBeVisible();
+  await expect(async () => {
+    if (await pb.locator("#modal").isVisible())
+      await pb.locator("[data-close]").click();
+    await pb.locator('[data-story="' + alice + '"]').click();
+    await expect(pb.locator(".story-view")).toContainText("Фото дня");
+    await expect(pb.locator(".story-view img")).toBeVisible();
+  }).toPass({ timeout: 15000 });
+  await pb.locator("[data-close]").click();
   await pa.locator("#nav-settings").click();
   await pa.locator("#profile-form [name=bio]").fill("Люблю котов");
   await pa.locator("#profile-form .primary").click();
@@ -286,30 +313,149 @@ try {
       },
     ).text,
   ).toBe("JS → Python 🐾");
+  if (staticMode) {
+    // The broker queues QoS 1 ciphertext for the same persistent tab session.
+    await pb.evaluate(() => {
+      const c = globalThis.CATCHAT_STATIC_TRANSPORT.client;
+      c.options.reconnectPeriod = 0;
+      c.stream.destroy();
+    });
+    await expect(pb.locator("#network")).toHaveText("Не в сети", {
+      timeout: 10000,
+    });
+    await pa.locator('[data-peer="' + bob + '"]').click();
+    await pa.locator("#draft").fill("Доставка после отключения");
+    await pa.locator("#send").click();
+    await expect(pa.locator(".mine .message-meta").last()).not.toContainText(
+      "◷",
+      { timeout: 10000 },
+    );
+    await pb.evaluate(() => {
+      const c = globalThis.CATCHAT_STATIC_TRANSPORT.client;
+      c.options.reconnectPeriod = 3000;
+      c.reconnect();
+    });
+    await expect(pb.locator("#network")).toHaveText("В сети", {
+      timeout: 15000,
+    });
+    await pb.locator('[data-peer="' + alice + '"]').click();
+    await expect(pb.locator("#messages")).toContainText(
+      "Доставка после отключения",
+      { timeout: 15000 },
+    );
+    // Actual Python/paho peer over TCP ↔ browser MQTT.js over WebSocket.
+    const browserProfile = await pa.evaluate(
+      async (nick) =>
+        globalThis.CATCHAT_STATIC_TRANSPORT.api("profile/" + nick),
+      alice,
+    );
+    const peerNick = "python" + suffix;
+    const seed = JSON.parse(
+      execFileSync(python, ["-m", "web.tests.mqtt_interop"], {
+        cwd: root,
+        input: JSON.stringify({
+          action: "seed",
+          nick: peerNick,
+          browser_nick: alice,
+          browser_profile: browserProfile,
+        }),
+        encoding: "utf8",
+        timeout: 20000,
+      }),
+    );
+    await expect(pa.locator('[data-peer="' + peerNick + '"]')).toBeVisible({
+      timeout: 15000,
+    });
+    await pa.locator('[data-peer="' + peerNick + '"]').click();
+    await expect(pa.locator("#messages")).toContainText(
+      "Python MQTT → browser 🐱",
+    );
+    await pa.locator("#draft").fill("Browser → Python MQTT 🐾");
+    await pa.locator("#send").click();
+    await expect(pa.locator("#messages")).toContainText(
+      "Browser → Python MQTT 🐾",
+    );
+    // Wait for PUBACK so the offline Python session has its queued reply.
+    await expect(pa.locator(".mine .message-meta")).not.toContainText("◷", {
+      timeout: 10000,
+    });
+    const reply = JSON.parse(
+      execFileSync(python, ["-m", "web.tests.mqtt_interop"], {
+        cwd: root,
+        input: JSON.stringify({
+          action: "receive",
+          nick: peerNick,
+          identity: seed.identity,
+          browser_nick: alice,
+          browser_profile: browserProfile,
+        }),
+        encoding: "utf8",
+        timeout: 20000,
+      }),
+    );
+    expect(reply.text).toBe("Browser → Python MQTT 🐾");
+  }
   // The connection label uses the requested wording and recovers after outage.
   await expect(pa.locator("#network")).toHaveText("В сети");
-  await pa.route("**/api/events?*", (route) =>
-    route.fulfill({
-      status: 503,
-      contentType: "application/json",
-      body: JSON.stringify({ detail: "Test outage" }),
-    }),
-  );
+  if (staticMode) {
+    await pa.evaluate(() => {
+      const client = globalThis.CATCHAT_STATIC_TRANSPORT.client;
+      client.options.reconnectPeriod = 0;
+      client.stream.destroy();
+    });
+  } else {
+    await pa.route("**/api/events?*", (route) =>
+      route.fulfill({
+        status: 503,
+        contentType: "application/json",
+        body: JSON.stringify({ detail: "Test outage" }),
+      }),
+    );
+  }
   await expect(pa.locator("#network")).toHaveText("Не в сети", {
     timeout: 10000,
   });
   await expect(pa.locator("#network")).toHaveClass(/offline/);
-  await pa.unroute("**/api/events?*");
-  await expect(pa.locator("#network")).toHaveText("В сети", { timeout: 10000 });
+  if (staticMode) {
+    await pa.evaluate(() => {
+      const client = globalThis.CATCHAT_STATIC_TRANSPORT.client;
+      client.options.reconnectPeriod = 3000;
+      client.reconnect();
+    });
+  } else await pa.unroute("**/api/events?*");
+  await expect(pa.locator("#network")).toHaveText("В сети", { timeout: 15000 });
   await expect(pa.locator("#network")).not.toHaveClass(/offline/);
   // Reload requires the password again and restores the encrypted local vault.
   await pa.reload();
   await pa.locator("[name=username]").fill(alice);
+  await pa.locator("[name=password]").fill("wrong password 123!");
+  await pa.locator(".auth-submit").click();
+  await expect(pa.locator("#auth-error")).toContainText("Неверный пароль", {
+    timeout: 15000,
+  });
   await pa.locator("[name=password]").fill(password);
   await pa.locator(".auth-submit").click();
   await expect(pa.locator("#new-chat")).toBeVisible({ timeout: 30000 });
   await pa.locator('[data-peer="' + bob + '"]').click();
   await expect(pa.locator("#messages")).toContainText("Отредактировано 🐾");
+  if (staticMode) {
+    // Same account in another tab must not evict the first connection.
+    const second = await a.newPage();
+    await second.goto("/");
+    await second.locator("[name=username]").fill(alice);
+    await second.locator("[name=password]").fill(password);
+    await second.locator(".auth-submit").click();
+    await expect(second.locator("#new-chat")).toBeVisible({ timeout: 30000 });
+    await expect(pa.locator("#network")).toHaveText("В сети");
+    const one = await pa.evaluate(
+      () => globalThis.CATCHAT_STATIC_TRANSPORT.client.options.clientId,
+    );
+    const two = await second.evaluate(
+      () => globalThis.CATCHAT_STATIC_TRANSPORT.client.options.clientId,
+    );
+    expect(one).not.toBe(two);
+    await second.close();
+  }
   expect(errors).toEqual([]);
   console.log(
     "PASS: desktop/mobile registration, encrypted messaging, read receipts, edits, reactions, attachments, groups, stories, profile, encrypted persistence and bidirectional Python/JS crypto compatibility.",
