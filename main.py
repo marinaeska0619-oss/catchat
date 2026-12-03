@@ -2197,6 +2197,9 @@ def main(page: ft.Page):
         field, peer = chat_view.get("input"), chat_view.get("peer")
         if field is not None and peer and state.get("user"):
             tools_state().setdefault("drafts", {})[peer] = (field.value or "")[:10000]
+            counter = chat_view.get("draft_counter")
+            if counter is not None:
+                counter.value = f"{len(field.value or '')} / 10000"
             save_tools()
 
     def open_tools(peer=None):
@@ -4393,6 +4396,7 @@ def main(page: ft.Page):
             content_padding=ft.padding.symmetric(horizontal=4, vertical=12))
 
         chat_view["input"] = msg_input
+        chat_view["draft_counter"] = draft_count
         draft_count.value = f"{len(msg_input.value or '')} / 10000"
         # ---- режим ответа / правки (полоска над полем ввода)
         mode_title = ft.Text("", size=13, weight=ft.FontWeight.BOLD, color=T["accent"], max_lines=1)
@@ -5632,7 +5636,9 @@ def main(page: ft.Page):
             safe_update()
 
             def go():
+                nonlocal opened_revision
                 ok = publish_profile()
+                opened_revision = profile_clock(u)
                 show_notify("Профиль сохранён" if ok else "Сохранено локально, сервер не ответил", error=not ok)
                 save_btn.disabled = False
                 safe_update()

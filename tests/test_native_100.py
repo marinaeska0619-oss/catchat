@@ -118,3 +118,13 @@ def test_native_workspace_constructs_actual_flet_controls(app,peer):
     look.controls[9].on_click(None)
     assert t['templates']==['A quick response']
     assert look.controls[10].controls
+
+
+def test_programmatic_quick_reply_also_updates_native_draft_counter(app):
+    t=ct.ensure_tools()
+    counter=SimpleNamespace(value='0 / 10000')
+    fn=nested(app,'stash_native_draft',chat_view=dict(input=SimpleNamespace(value='Quick reply'),peer='friend',draft_counter=counter),
+              state=dict(user=dict(username='owner')),tools_state=lambda:t,save_tools=Mock())
+    fn()
+    assert counter.value=='11 / 10000'
+    assert t['drafts']['friend']=='Quick reply'

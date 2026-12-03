@@ -163,7 +163,7 @@ index 0000000..274fced
 +            print("::error title=Native packaging failed::" + str(exc).replace("%", "%25").replace("\n", "%0A"))
 +        raise
 diff --git a/main.py b/main.py
-index 6a85232..4ed9616 100644
+index 6a85232..f81e6de 100644
 --- a/main.py
 +++ b/main.py
 @@ -1,5 +1,8 @@
@@ -587,7 +587,7 @@ index 6a85232..4ed9616 100644
          w, h = page.width or 0, page.height or 0
          if is_mobile:  # планшет / складной телефон: две панели, но не на телефоне в альбомной ориентации
              return w >= 900 and h >= 560
-@@ -1962,7 +2178,250 @@ def main(page: ft.Page):
+@@ -1962,7 +2178,253 @@ def main(page: ft.Page):
      def me():
          return state["user"]["username"]
  
@@ -610,6 +610,9 @@ index 6a85232..4ed9616 100644
 +        field, peer = chat_view.get("input"), chat_view.get("peer")
 +        if field is not None and peer and state.get("user"):
 +            tools_state().setdefault("drafts", {})[peer] = (field.value or "")[:10000]
++            counter = chat_view.get("draft_counter")
++            if counter is not None:
++                counter.value = f"{len(field.value or '')} / 10000"
 +            save_tools()
 +
 +    def open_tools(peer=None):
@@ -838,7 +841,7 @@ index 6a85232..4ed9616 100644
          if isinstance(nick, str) and nick.startswith("#"):
              g = store.get_group(nick[1:])
              return g["name"] if g else "Группа"
-@@ -2522,6 +2981,28 @@ def main(page: ft.Page):
+@@ -2522,6 +2984,28 @@ def main(page: ft.Page):
              show_notify(f"⚠ У {display_name(nick)} изменился ключ шифрования! Сверь отпечатки.", error=True)
          update_peer_ui(nick)
  
@@ -867,7 +870,7 @@ index 6a85232..4ed9616 100644
      def heal_own_profile(payload):
          """Пароль брокера общий, поэтому кто угодно может стереть или подменить запись в реестре.
          Мы подписаны на свой профиль: если там пусто или чужой ключ — сразу публикуем свой заново."""
-@@ -2531,11 +3012,15 @@ def main(page: ft.Page):
+@@ -2531,11 +3015,15 @@ def main(page: ft.Page):
          if payload:
              try:
                  prof = json.loads(payload.decode("utf-8"))
@@ -886,7 +889,7 @@ index 6a85232..4ed9616 100644
              return
          state["heal_ts"] = time.time()
          if publish_profile():
-@@ -2594,7 +3079,7 @@ def main(page: ft.Page):
+@@ -2594,7 +3082,7 @@ def main(page: ft.Page):
  
      def system_notify(peer, title, body, sender=None, force=False):
          """Системное уведомление (шторка / «тост»). Внутри приложения полосок снизу больше не показываем."""
@@ -895,7 +898,7 @@ index 6a85232..4ed9616 100644
              return
          if app_state["fg"] and not force:
              if state["screen"] == "chat" and state["active_peer"] == peer:
-@@ -2827,10 +3312,11 @@ def main(page: ft.Page):
+@@ -2827,10 +3315,11 @@ def main(page: ft.Page):
              keep["group"] = gid
  
          is_open = state["screen"] == "chat" and state["active_peer"] == peer
@@ -908,7 +911,7 @@ index 6a85232..4ed9616 100644
          store.add_message(msg)
          if new_chat and not gid:
              subscribe_peer(sender)
-@@ -2838,8 +3324,11 @@ def main(page: ft.Page):
+@@ -2838,8 +3327,11 @@ def main(page: ft.Page):
          send_ack(sender, msg_id, "delivered")
          if is_open and chat_view["list"] is not None:
              append_bubble(msg)
@@ -921,7 +924,7 @@ index 6a85232..4ed9616 100644
          else:
              notify_incoming(peer, sender, msg)
              refresh_chats_list()
-@@ -3249,7 +3738,8 @@ def main(page: ft.Page):
+@@ -3249,7 +3741,8 @@ def main(page: ft.Page):
          w = page.width or 420
          if is_wide() and state["screen"] == "chat":
              w -= left_width() + 1  # чат занимает только правую часть окна
@@ -931,7 +934,7 @@ index 6a85232..4ed9616 100644
  
      def date_chip(ts):
          return ft.Row([ft.Container(
-@@ -3269,7 +3759,7 @@ def main(page: ft.Page):
+@@ -3269,7 +3762,7 @@ def main(page: ft.Page):
              return wrap
          is_me = (m["sender"] == me())
          meta = m.get("meta") if isinstance(m.get("meta"), dict) else {}
@@ -940,7 +943,7 @@ index 6a85232..4ed9616 100644
          fg = T["bubble_out_text"] if is_me else T["text"]
          meta_color = ft.Colors.with_opacity(0.6, fg)
          accent_line = "#FFFFFF" if is_me and T["dark"] else T["accent"]
-@@ -3332,6 +3822,8 @@ def main(page: ft.Page):
+@@ -3332,6 +3825,8 @@ def main(page: ft.Page):
              txt = m.get("text") or ""
              big = prefs.get("big_emoji", True) and is_emoji_only(txt)
              content_widget = ft.Text(txt, size=fs * 2.6 if big else fs, color=fg, selectable=True)
@@ -949,7 +952,7 @@ index 6a85232..4ed9616 100644
  
          top = []
          if is_group(m["peer"]) and not is_me:  # в группе подписываем автора входящих
-@@ -3403,7 +3895,7 @@ def main(page: ft.Page):
+@@ -3403,7 +3898,7 @@ def main(page: ft.Page):
          # переносится по ширине окна. Раньше ширина была жёстко 260 px, и на ПК длинные сообщения были «столбиком».
          pad = bubble_side_pad()
          row = [bubble]
@@ -958,7 +961,7 @@ index 6a85232..4ed9616 100644
              row = [ft.Container(content=make_avatar_widget(m["sender"], avatar_path_of(m["sender"]), radius=15),
                                  on_click=lambda e, n=m["sender"]: open_profile(n), margin=ft.margin.only(right=6)),
                     ft.Column([bubble], spacing=0, expand=True, horizontal_alignment=ft.CrossAxisAlignment.START)]
-@@ -3437,7 +3929,7 @@ def main(page: ft.Page):
+@@ -3437,7 +3932,7 @@ def main(page: ft.Page):
          lst, peer = chat_view.get("list"), chat_view.get("peer")
          if lst is None or state["screen"] != "chat" or chat_view.get("oldest_ts") is None:
              return False
@@ -967,7 +970,7 @@ index 6a85232..4ed9616 100644
          if lst.controls and getattr(lst.controls[0], "data", None) == "older":
              lst.controls.pop(0)
          if not older:
-@@ -3456,10 +3948,14 @@ def main(page: ft.Page):
+@@ -3456,10 +3951,14 @@ def main(page: ft.Page):
          if len(older) >= count:
              head.insert(0, older_button())
          lst.controls[0:0] = head
@@ -983,7 +986,7 @@ index 6a85232..4ed9616 100644
              safe_update()
          return True
  
-@@ -3474,7 +3970,7 @@ def main(page: ft.Page):
+@@ -3474,7 +3973,7 @@ def main(page: ft.Page):
              show_notify("Сообщение не найдено (возможно, удалено)")
              return
          try:
@@ -992,7 +995,7 @@ index 6a85232..4ed9616 100644
          except Exception:
              pass
  
-@@ -3628,7 +4124,12 @@ def main(page: ft.Page):
+@@ -3628,7 +4127,12 @@ def main(page: ft.Page):
                                           bgcolor=ft.Colors.with_opacity(0.25, T["accent"]) if em == my_r else None,
                                           on_click=act(lambda x=em: toggle_reaction(m["id"], x)))
                              for em in REACTIONS], wrap=True, spacing=2, alignment=ft.MainAxisAlignment.CENTER)
@@ -1006,7 +1009,7 @@ index 6a85232..4ed9616 100644
          if can_send:
              items.append(item(ft.Icons.REPLY_ROUNDED, "Ответить", lambda: start_reply(m["id"])))
          if m["type"] == "text":
-@@ -3699,25 +4200,29 @@ def main(page: ft.Page):
+@@ -3699,25 +4203,29 @@ def main(page: ft.Page):
              actions=[ft.TextButton("Отмена", on_click=lambda e: close_dialog())]))
  
      def append_bubble(msg):
@@ -1043,7 +1046,7 @@ index 6a85232..4ed9616 100644
          rows = store.unread_incoming(peer, me())
          if prefs.get("send_read", True):
              for r in rows:
-@@ -3808,6 +4313,10 @@ def main(page: ft.Page):
+@@ -3808,6 +4316,10 @@ def main(page: ft.Page):
  
      @locked
      def render_chat_room(peer_nick):
@@ -1054,7 +1057,7 @@ index 6a85232..4ed9616 100644
          close_layer(update=False)
          state["screen"] = "chat"
          state["active_peer"] = peer_nick
-@@ -3815,11 +4324,14 @@ def main(page: ft.Page):
+@@ -3815,11 +4327,14 @@ def main(page: ft.Page):
          page.floating_action_button = None
          fs = int(appearance.get("font_size") or 15)
  
@@ -1071,7 +1074,7 @@ index 6a85232..4ed9616 100644
          grp = group_of(peer_nick)
          can_send = peer_recipients(peer_nick) is not None
          msgs = store.messages(peer_nick, HISTORY_PAGE)
-@@ -3830,6 +4342,7 @@ def main(page: ft.Page):
+@@ -3830,6 +4345,7 @@ def main(page: ft.Page):
                  chat_view["last_day"] = d
              chat_list.controls.append(build_bubble(m))
          chat_view["oldest_ts"] = msgs[0]["ts"] if msgs else None
@@ -1079,7 +1082,7 @@ index 6a85232..4ed9616 100644
          chat_view["first_day"] = day_key(msgs[0]["ts"]) if msgs else None
          if len(msgs) >= HISTORY_PAGE:
              chat_list.controls.insert(0, older_button())
-@@ -3845,13 +4358,42 @@ def main(page: ft.Page):
+@@ -3845,13 +4361,43 @@ def main(page: ft.Page):
                  bgcolor=ft.Colors.with_opacity(0.35, "black"), border_radius=18, padding=20,
                  margin=ft.margin.only(top=60, left=40, right=40)))
  
@@ -1118,11 +1121,12 @@ index 6a85232..4ed9616 100644
              content_padding=ft.padding.symmetric(horizontal=4, vertical=12))
  
 +        chat_view["input"] = msg_input
++        chat_view["draft_counter"] = draft_count
 +        draft_count.value = f"{len(msg_input.value or '')} / 10000"
          # ---- режим ответа / правки (полоска над полем ввода)
          mode_title = ft.Text("", size=13, weight=ft.FontWeight.BOLD, color=T["accent"], max_lines=1)
          mode_text = ft.Text("", size=12, color=T["muted"], max_lines=1, overflow=ft.TextOverflow.ELLIPSIS)
-@@ -3903,6 +4445,8 @@ def main(page: ft.Page):
+@@ -3903,6 +4449,8 @@ def main(page: ft.Page):
                  return
              if send_outgoing(peer_nick, "text", text=text, meta=take_reply_meta()):
                  msg_input.value = ""
@@ -1131,7 +1135,7 @@ index 6a85232..4ed9616 100644
                  set_mode(None)
                  safe_update()
                  try:
-@@ -3911,6 +4455,9 @@ def main(page: ft.Page):
+@@ -3911,6 +4459,9 @@ def main(page: ft.Page):
                      pass
  
          def on_typing(e):
@@ -1141,7 +1145,7 @@ index 6a85232..4ed9616 100644
              if (msg_input.value or "").strip():
                  send_typing(peer_nick)
  
-@@ -4094,9 +4641,9 @@ def main(page: ft.Page):
+@@ -4094,9 +4645,9 @@ def main(page: ft.Page):
                           ink=True),
          ], spacing=8, vertical_alignment=ft.CrossAxisAlignment.END)
          if can_send:
@@ -1153,7 +1157,7 @@ index 6a85232..4ed9616 100644
                                                            text_align=ft.TextAlign.CENTER), padding=12,
                                            alignment=ft.alignment.center)]
          composer = ft.Container(
-@@ -4738,7 +5285,8 @@ def main(page: ft.Page):
+@@ -4738,7 +5289,8 @@ def main(page: ft.Page):
          u, ident = state["user"], state["identity"]
          p = {"v": 3, "username": u["username"], "name": u["name"], "auth": u["auth"],
               "enc_pub": ident["enc_pub"], "sign_pub": ident["sign_pub"], "key_blob": u["key_blob"],
@@ -1163,7 +1167,7 @@ index 6a85232..4ed9616 100644
          if u.get("terms_version"):
              p["terms"] = {"v": u["terms_version"], "ts": u.get("terms_accepted_at")}
          if u.get("bio"):
-@@ -4750,6 +5298,9 @@ def main(page: ft.Page):
+@@ -4750,6 +5302,9 @@ def main(page: ft.Page):
          return sign_profile(p, ident)
  
      def publish_profile():
@@ -1173,7 +1177,7 @@ index 6a85232..4ed9616 100644
          return claim_profile(build_registry_profile())
  
      # ------------------------------------------------------------ соглашение
-@@ -5020,8 +5571,20 @@ def main(page: ft.Page):
+@@ -5020,8 +5575,20 @@ def main(page: ft.Page):
          ]
  
      # ---------------- профиль
@@ -1194,7 +1198,7 @@ index 6a85232..4ed9616 100644
  
          def handle_avatar(path):
              data = compress_image_bytes(path, max_size=512, quality=82)
-@@ -5055,6 +5618,9 @@ def main(page: ft.Page):
+@@ -5055,6 +5622,9 @@ def main(page: ft.Page):
          save_btn = primary_button("Сохранить", icon=ft.Icons.CHECK)
  
          def save(e=None):
@@ -1204,7 +1208,17 @@ index 6a85232..4ed9616 100644
              new_name = (name_field.value or "").strip()
              new_bio = (bio_field.value or "").strip()[:BIO_MAX]
              if not new_name:
-@@ -5084,6 +5650,7 @@ def main(page: ft.Page):
+@@ -5066,7 +5636,9 @@ def main(page: ft.Page):
+             safe_update()
+ 
+             def go():
++                nonlocal opened_revision
+                 ok = publish_profile()
++                opened_revision = profile_clock(u)
+                 show_notify("Профиль сохранён" if ok else "Сохранено локально, сервер не ответил", error=not ok)
+                 save_btn.disabled = False
+                 safe_update()
+@@ -5084,6 +5656,7 @@ def main(page: ft.Page):
  
          has_photo = bool(u.get("avatar_path"))
          return [
@@ -1212,7 +1226,7 @@ index 6a85232..4ed9616 100644
              ft.Container(content=ft.Column([
                  ft.Container(content=make_avatar_widget(u["username"], u.get("avatar_path"), radius=56),
                               on_click=lambda e: open_image(u["avatar_path"], fname="avatar.jpg",
-@@ -5217,6 +5784,9 @@ def main(page: ft.Page):
+@@ -5217,6 +5790,9 @@ def main(page: ft.Page):
                  switch_row(ft.Icons.EMOJI_EMOTIONS_OUTLINED, "Крупные эмодзи",
                             "Сообщение из 1–3 эмодзи — большим размером", prefs.get("big_emoji", True),
                             toggle_pref("big_emoji"), "#FFB300"),
@@ -1222,7 +1236,7 @@ index 6a85232..4ed9616 100644
                  nav_row(ft.Icons.FORMAT_SIZE, "Размер шрифта и фон чата", "Настраивается в «Оформлении»",
                          lambda e: render_appearance_screen(), "#8E6CEF"),
              ]),
-@@ -5548,7 +6118,10 @@ def main(page: ft.Page):
+@@ -5548,7 +6124,10 @@ def main(page: ft.Page):
          def picked(path, name):
              try:
                  with open(path, "rb") as f:
@@ -1234,7 +1248,7 @@ index 6a85232..4ed9616 100644
              except Exception:
                  show_notify("Не удалось прочитать файл", error=True)
                  return
-@@ -5569,7 +6142,11 @@ def main(page: ft.Page):
+@@ -5569,7 +6148,11 @@ def main(page: ft.Page):
                  if data.get("owner") != me():
                      fail(f"Это копия другого аккаунта (@{data.get('owner')})")
                      return
@@ -1247,7 +1261,7 @@ index 6a85232..4ed9616 100644
                  close_dialog()
                  show_notify(f"Восстановлено сообщений: {added}")
                  rerender_settings("data")
-@@ -6170,6 +6747,7 @@ def main(page: ft.Page):
+@@ -6170,6 +6753,7 @@ def main(page: ft.Page):
  
      @locked
      def render_chats_list():
@@ -1255,7 +1269,7 @@ index 6a85232..4ed9616 100644
          close_layer(update=False)
          state["screen"] = "chats"
          state["active_peer"] = None
-@@ -6202,7 +6780,7 @@ def main(page: ft.Page):
+@@ -6202,7 +6786,7 @@ def main(page: ft.Page):
      def build_chats_pane():
          """Колонка со списком чатов (шапка, поиск, истории, чаты). На ПК — левая часть окна."""
          wide = is_wide()
@@ -1264,7 +1278,7 @@ index 6a85232..4ed9616 100644
          # размеры строки списка: (радиус аватарки, имя, превью, отступ по вертикали, расстояние между строками)
          av_r, name_fs, prev_fs, pad_v, row_gap = (24, 15, 13, 6, 1) if compact else (25, 16, 14, 7, 0)
          net = str(state["net"])  # сразу рисуем реальное состояние, а не «красную точку» до первого события сети
-@@ -6257,6 +6835,7 @@ def main(page: ft.Page):
+@@ -6257,6 +6841,7 @@ def main(page: ft.Page):
                         ft.Row([net_dot, net_label], spacing=6, vertical_alignment=ft.CrossAxisAlignment.CENTER)],
                        spacing=0, expand=True),
              icon_btn(ft.Icons.SEARCH, toggle_search, "Поиск по чатам"),
@@ -1272,7 +1286,7 @@ index 6a85232..4ed9616 100644
              icon_btn(ft.Icons.PALETTE_OUTLINED, lambda e: render_appearance_screen(), "Оформление"),
              icon_btn(ft.Icons.SETTINGS_OUTLINED, lambda e: render_settings_screen(), "Настройки"),
          ])
-@@ -6367,7 +6946,8 @@ def main(page: ft.Page):
+@@ -6367,7 +6952,8 @@ def main(page: ft.Page):
                  preview = f"{display_name(last['sender'])}: {preview}"
              elif last and is_group(peer) and last["sender"] == me_nick:
                  preview = f"Ты: {preview}"
@@ -1282,7 +1296,7 @@ index 6a85232..4ed9616 100644
              meta_row = [ft.Text(fmt_list_time(ts) if last else "", size=12,
                                  color=T["accent"] if n else T["muted"])]
              preview_row = []
-@@ -6399,7 +6979,7 @@ def main(page: ft.Page):
+@@ -6399,7 +6985,7 @@ def main(page: ft.Page):
                                   on_click=lambda e, p=peer: open_profile(p), border_radius=28,
                                   tooltip="Профиль"),
                      ft.Column([
@@ -1291,7 +1305,7 @@ index 6a85232..4ed9616 100644
                                          expand=True, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS, color=T["text"]),
                                  *meta_row], spacing=6),
                          ft.Row(preview_row, spacing=4),
-@@ -6407,19 +6987,24 @@ def main(page: ft.Page):
+@@ -6407,19 +6993,24 @@ def main(page: ft.Page):
                  ], spacing=10 if compact else 12),
                  padding=ft.padding.symmetric(horizontal=8, vertical=pad_v),
                  border_radius=12, data="sel" if selected else None,
@@ -1321,7 +1335,7 @@ index 6a85232..4ed9616 100644
                  controls.append(chat_item(ts, peer, last))
              if not items:
                  controls.append(ft.Container(
-@@ -7158,6 +7743,7 @@ def main(page: ft.Page):
+@@ -7158,6 +7749,7 @@ def main(page: ft.Page):
                               "key_blob": existing["key_blob"], "hide_online": False,
                               "hide_search": bool(existing.get("privacy", {}).get("hide_search")),
                               "avatar_path": avatar, "bio": str(existing.get("bio") or "")[:BIO_MAX],
@@ -1329,7 +1343,7 @@ index 6a85232..4ed9616 100644
                               "terms_version": (existing.get("terms") or {}).get("v"),
                               "terms_accepted_at": (existing.get("terms") or {}).get("ts")}
              if needs_kdf_upgrade(existing.get("auth")) or needs_kdf_upgrade(existing.get("key_blob")):
-@@ -7507,4 +8093,5 @@ def safe_main(page: ft.Page):
+@@ -7507,4 +8099,5 @@ def safe_main(page: ft.Page):
              traceback.print_exc()
  
  

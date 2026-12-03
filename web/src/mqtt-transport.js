@@ -480,6 +480,7 @@ export class MqttTransport {
         !(await C.verifyProfile(body))
       )
         throw fail("Неверный профиль", 400);
+      if (!canApplyProfile(old, body)) throw fail("Уже существует более новый профиль", 409);
       await this.send(
         `${ROOT}/registry/${this.nick}`,
         C.bytes(JSON.stringify(body)),
