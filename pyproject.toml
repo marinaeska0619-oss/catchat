@@ -1,0 +1,27 @@
+[project]
+name = "catchat"
+version = "0.4.0"
+description = "CatChat MQTT Messenger"
+requires-python = ">=3.10,<3.14"
+dependencies = [
+    "flet==0.28.3",
+    "flet-video==0.1.1",
+    "paho-mqtt==2.1.0",
+    "cryptography==43.0.1",
+    "pillow==11.1.0",
+    "cffi==1.17.1; python_version < '3.14'",
+    "certifi==2024.8.30",
+]
+
+[tool.flet]
+org = "com.telephone.catchat"
+product = "CatChat"
+company = "Telephone"
+
+[tool.flet.android.permission]
+"android.permission.INTERNET" = true
+"android.permission.ACCESS_NETWORK_STATE" = true
+"android.permission.POST_NOTIFICATIONS" = true
+
+[tool.flet.app]
+exclude = ["build", "dist", ".venv", ".git", "__pycache__", "installer.iss", "build_all.ps1"]
