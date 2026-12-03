@@ -351,6 +351,36 @@ def fmt_duration(sec):
         sec = 0
     return f"{sec // 60}:{sec % 60:02d}"
 
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+ICON_PATH = os.path.join(APP_DIR, "icon.png")
+
+
+@lru_cache(maxsize=8)
+def logo_b64(side=256):
+    """Логотип CatChat (icon.png рядом с main.py), уменьшенный под нужный размер, в base64. None — если файла нет."""
+    try:
+        with Image.open(ICON_PATH) as im:
+            im = im.convert("RGB")
+            im.thumbnail((side, side), Image.LANCZOS)
+            buf = io.BytesIO()
+            im.save(buf, "PNG", optimize=True)
+            return base64.b64encode(buf.getvalue()).decode("ascii")
+    except Exception:
+        return None
+
+
+def windows_icon_path():
+    """.ico для заголовка окна на Windows (Flet там принимает только .ico)."""
+    try:
+        dst = os.path.join(CACHE_DIR, "app_icon.ico")
+        if not os.path.exists(dst) or os.path.getmtime(dst) < os.path.getmtime(ICON_PATH):
+            with Image.open(ICON_PATH) as im:
+                im.convert("RGBA").save(dst, sizes=[(16, 16), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])
+        return dst
+    except Exception:
+        return None
+
+
 def compress_image_bytes(file_path, max_size=320, quality=75):
     try:
         with Image.open(file_path) as img:
@@ -1267,6 +1297,8 @@ def main(page: ft.Page):
             page.window.height = 820
             page.window.min_width = 360
             page.window.min_height = 560
+            if sys.platform.startswith("win") and windows_icon_path():
+                page.window.icon = windows_icon_path()
         except Exception:
             pass
 
@@ -1522,6 +1554,22 @@ def main(page: ft.Page):
         return ft.Stack([core, ft.Container(width=dot, height=dot, border_radius=dot / 2, bgcolor=T["online"],
                                             border=ft.border.all(2, T["panel"]), right=0, bottom=0,
                                             visible=bool(online))], width=d, height=d)
+
+    def app_logo(size=96, shadow=False):
+        """Логотип из icon.png; если файла нет — запасной вариант с котиком."""
+        radius = int(size * 0.24)
+        b64 = logo_b64(256 if size > 64 else 128)
+        acc = T["accent"]
+        sh = ft.BoxShadow(blur_radius=24, color=ft.Colors.with_opacity(0.45, acc), offset=ft.Offset(0, 8)) \
+            if shadow else None
+        if b64:
+            return ft.Container(content=ft.Image(src_base64=b64, width=size, height=size, fit=ft.ImageFit.COVER),
+                                width=size, height=size, border_radius=radius, shadow=sh,
+                                clip_behavior=ft.ClipBehavior.ANTI_ALIAS)
+        return ft.Container(content=ft.Text("🐱", size=int(size * 0.48)), width=size, height=size,
+                            border_radius=radius, alignment=ft.alignment.center, shadow=sh,
+                            gradient=ft.LinearGradient(begin=ft.alignment.top_left, end=ft.alignment.bottom_right,
+                                                       colors=[acc, ft.Colors.with_opacity(0.6, acc)]))
 
     def icon_btn(icon, on_click, tooltip=None, color=None, size=22):
         return ft.IconButton(icon=icon, icon_color=color or T["muted"], icon_size=size, tooltip=tooltip,
@@ -4760,13 +4808,9 @@ def main(page: ft.Page):
 
     # ---------------- о приложении
     def settings_about():
-        acc = T["accent"]
         return [
             ft.Container(content=ft.Column([
-                ft.Container(content=ft.Text("🐱", size=40), width=80, height=80, border_radius=24,
-                             alignment=ft.alignment.center,
-                             gradient=ft.LinearGradient(begin=ft.alignment.top_left, end=ft.alignment.bottom_right,
-                                                        colors=[acc, ft.Colors.with_opacity(0.6, acc)])),
+                app_logo(80),
                 ft.Text("CatChat", size=24, weight=ft.FontWeight.BOLD, color=T["text"]),
                 ft.Text(f"Версия {APP_VERSION}", size=13, color=T["muted"]),
             ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=6),
@@ -5504,6 +5548,8 @@ def main(page: ft.Page):
                          on_click=lambda e: open_profile(me_nick), border_radius=20, tooltip="Мой профиль",
                          padding=ft.padding.only(left=6)),
             ft.Container(width=6),
+            app_logo(30),
+            ft.Container(width=2),
             ft.Column([ft.Text("CatChat", size=20, weight=ft.FontWeight.BOLD, color=T["text"]),
                        ft.Row([net_dot, net_label], spacing=6, vertical_alignment=ft.CrossAxisAlignment.CENTER)],
                       spacing=0, expand=True),
@@ -5620,7 +5666,7 @@ def main(page: ft.Page):
             if not items:
                 controls.append(ft.Container(
                     content=ft.Column([
-                        ft.Text("🐱", size=64),
+                        app_logo(88),
                         ft.Text("Пока нет чатов", size=18, color=T["text"], weight=ft.FontWeight.BOLD),
                         ft.Text("Нажми ✎ внизу и найди друга по @user", size=13, color=T["muted"]),
                         ft.Container(height=6),
@@ -5799,12 +5845,7 @@ def main(page: ft.Page):
         name_field.on_submit = lambda e: nick_field.focus()
 
         acc = T["accent"]
-        logo = ft.Container(content=ft.Text("🐱", size=46), width=96, height=96, border_radius=30,
-                            alignment=ft.alignment.center,
-                            gradient=ft.LinearGradient(begin=ft.alignment.top_left, end=ft.alignment.bottom_right,
-                                                       colors=[acc, ft.Colors.with_opacity(0.6, acc)]),
-                            shadow=ft.BoxShadow(blur_radius=24, color=ft.Colors.with_opacity(0.45, acc),
-                                                offset=ft.Offset(0, 8)))
+        logo = app_logo(110, shadow=True)
         card = ft.Container(
             content=ft.Column([
                 ft.Container(content=ft.Row([seg("Регистрация", "register"), seg("Вход", "login")], spacing=4),
@@ -5821,7 +5862,6 @@ def main(page: ft.Page):
                 ft.Container(height=TOP_PAD),
                 logo,
                 ft.Text("CatChat", size=32, weight=ft.FontWeight.BOLD, color=T["text"]),
-                ft.Text("Защищённый мессенджер · сквозное шифрование", size=13, color=T["muted"]),
                 ft.Container(height=8),
                 card,
                 ft.Container(height=4),
