@@ -2,6 +2,7 @@ flet[all]==0.28.3
 flet-video==0.1.1
 flet-audio==0.1.0
 flet-audio-recorder==0.1.0
+flet-permission-handler==0.1.0
 paho-mqtt==2.1.0
 cryptography==43.0.1
 pillow==11.1.0
